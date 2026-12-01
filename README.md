@@ -47,30 +47,32 @@ Windows（推荐用目录联接 / Junction，改源码后在桌面端点 Rescan 
 ```powershell
 # PowerShell（默认 HERMES_HOME 为 $env:USERPROFILE\.hermes 或 $env:HERMES_HOME）
 $HermesHome = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $env:USERPROFILE ".hermes" }
-New-Item -ItemType Directory -Force -Path (Join-Path $HermesHome "plugins") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $HermesHome "plugins"), (Join-Path $HermesHome "desktop-plugins") | Out-Null
 cmd /c mklink /J "$HermesHome\plugins\dev-swarm" "E:\vscode\hermes-dev-swarm"
+cmd /c mklink /J "$HermesHome\desktop-plugins\dev-swarm" "E:\vscode\hermes-dev-swarm\desktop"
 ```
 
 macOS / Linux：
 
 ```bash
-mkdir -p "${HERMES_HOME:-$HOME/.hermes}/plugins"
+mkdir -p "${HERMES_HOME:-$HOME/.hermes}/plugins" "${HERMES_HOME:-$HOME/.hermes}/desktop-plugins"
 ln -s /path/to/hermes-dev-swarm "${HERMES_HOME:-$HOME/.hermes}/plugins/dev-swarm"
+ln -s /path/to/hermes-dev-swarm/desktop "${HERMES_HOME:-$HOME/.hermes}/desktop-plugins/dev-swarm"
 ```
 
 ### 2. 开启两个独立开关（Unified Package 必须两处都开）
 
-1. **Python 后端开关**：在 `$HERMES_HOME/config.yaml` 中启用插件（见下方完整配置）；
-2. **Desktop 前端开关**：打开 Hermes Desktop → **Capabilities → Plugins**，打开 **Dev Swarm** 开关（或执行 `⌘K / Ctrl+K → Reload desktop plugins`）。
+1. **Python 后端开关**：运行 `hermes plugins enable dev-swarm`，并在 `$HERMES_HOME/config.yaml` 中补入下方 `plugins.entries` / `delegation` 配置；
+2. **Desktop 前端开关**：打开 Hermes Desktop → 左侧栏 **技能与工具 → 插件**（英文界面为 **Capabilities → Plugins**），打开 **Dev Swarm** 开关（或按 `Ctrl+K / ⌘K → Reload desktop plugins`）。
 
 ### 3. 推荐的 `config.yaml` 配置（使用 `nous` + `deepseek/deepseek-v4.1-flash-1017`）
 
 ```yaml
 plugins:
-  enabled: true
+  enabled:
+    - dev-swarm
   entries:
     dev-swarm:
-      enabled: true
       allow_gateway_injection: true          # 允许目标模式 subagent_stop 后自动唤醒主控
       granted_capabilities:
         - conversation.cards                 # 允许在主控对话内弹出交互式方案确认卡

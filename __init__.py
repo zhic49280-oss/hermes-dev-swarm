@@ -138,6 +138,7 @@ def register(ctx) -> None:
 
     db = SwarmDB()
     db.reconcile_interrupted_on_startup()
+    db.close()
     orch = DevSwarmOrchestrator(db=db, ctx=ctx)
     _ORCHESTRATOR = orch
 
