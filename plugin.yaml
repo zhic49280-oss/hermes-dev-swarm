@@ -1,0 +1,58 @@
+name: dev-swarm
+version: 0.1.0
+description: "Standalone Hermes Desktop multi-agent software-development swarm (Architect, Researcher, Frontend, Backend, Verifier) with a live 5-column Kanban war room, contract-first waves, and autonomous Goal Mode."
+author: dev-swarm
+kind: standalone
+requires_hermes: ">=0.23.0"
+platforms:
+  - linux
+  - macos
+  - windows
+capabilities:
+  - conversation.cards
+provides_tools:
+  - devswarm_init_run
+  - devswarm_lock_contract
+  - devswarm_approve_run
+  - devswarm_dispatch_wave
+  - devswarm_advance
+  - devswarm_card_update
+  - devswarm_status
+provides_hooks:
+  - subagent_start
+  - subagent_stop
+  - post_api_request
+  - pre_tool_call
+config_schema:
+  default_mode:
+    type: str
+    default: "collab"
+    description: "Default execution mode for new swarm runs: 'collab' (pause for plan approval) or 'goal' (autonomous waves until DoD passes)."
+  max_concurrent_workers:
+    type: int
+    default: 6
+    description: "Maximum parallel workers per wave (clamped to Hermes in-process pool cap of 8)."
+  max_card_rejections:
+    type: int
+    default: 4
+    description: "Circuit breaker: maximum verifier rejections on one card before escalating to blocked."
+  max_run_cost_usd:
+    type: float
+    default: 5.0
+    description: "Circuit breaker: estimated USD spend cap per run before pausing."
+  watchdog_timeout_seconds:
+    type: int
+    default: 180
+    description: "Seconds without worker activity before flagging a card stalled/blocked."
+  block_destructive_commands:
+    type: bool
+    default: true
+    description: "Block destructive shell commands (git push --force, rm -rf /, DROP DATABASE, git reset --hard) via pre_tool_call."
+  default_provider:
+    type: str
+    default: ""
+    description: "Optional fallback provider slug (e.g. nous) when an auxiliary role slot is unset."
+  default_model:
+    type: str
+    default: ""
+    description: "Optional fallback model id (e.g. deepseek/deepseek-v4.1-flash-1017) when an auxiliary role slot is unset."
