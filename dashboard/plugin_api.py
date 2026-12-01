@@ -7,14 +7,12 @@ actions (Approve / Resume / Reply) update SQLite, broadcast ``plugin.dev-swarm.u
 and optionally wake the controller session via ``ctx.inject_message``.
 """
 
-from __future__ import annotations
-
 import importlib.util
 import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Body, HTTPException
 from pydantic import BaseModel, Field
 
 router = APIRouter()
@@ -127,7 +125,7 @@ def get_run_detail(run_id: str) -> dict[str, Any]:
 
 
 @router.post("/runs/{run_id}/approve")
-def approve_run(run_id: str, body: ApproveBody | None = None) -> dict[str, Any]:
+def approve_run(run_id: str, body: Optional[ApproveBody] = Body(default=None)) -> dict[str, Any]:
     db, orch, _ = _get_runtime()
     run = db.get_run(run_id)
     if not run:

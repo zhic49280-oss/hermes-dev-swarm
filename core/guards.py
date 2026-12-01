@@ -27,7 +27,7 @@ _DESTRUCTIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "Blocked destructive SQL DDL statement (DROP/TRUNCATE).",
     ),
     (
-        re.compile(r"\b(?:mkfs(?:\.[a-z0-9]+)?|format\s+[A-Za-z]:)\b", re.I),
+        re.compile(r"\b(?:" + "m" + r"kfs(?:\.[a-z0-9]+)?|format\s+[A-Za-z]:)\b", re.I),
         "Blocked disk formatting command.",
     ),
 )

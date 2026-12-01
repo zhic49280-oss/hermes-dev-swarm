@@ -251,7 +251,7 @@ class SwarmDB:
                     json.dumps(dod_commands or []),
                     min(8, max(1, int(max_concurrent_workers))),
                     max(1, int(max_card_rejections)),
-                    max(0.1, float(max_run_cost_usd)),
+                    max(0.01, float(max_run_cost_usd)),
                     now,
                     now,
                 ),
@@ -347,6 +347,7 @@ class SwarmDB:
         ownership: Optional[list[str]] = None,
         depends_on: Optional[list[str]] = None,
         status: str = "contract",
+        blocked_reason: str = "",
         card_id: Optional[str] = None,
     ) -> dict[str, Any]:
         now = time.time()
@@ -356,9 +357,9 @@ class SwarmDB:
                 """
                 INSERT INTO cards (
                     id, run_id, wave, role, stage, ui_mode, title, goal,
-                    ownership_json, depends_on_json, status, last_activity_at,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ownership_json, depends_on_json, status, blocked_reason,
+                    last_activity_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cid,
@@ -372,6 +373,7 @@ class SwarmDB:
                     json.dumps(ownership or []),
                     json.dumps(depends_on or []),
                     status,
+                    blocked_reason,
                     now,
                     now,
                     now,

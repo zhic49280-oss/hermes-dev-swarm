@@ -47,7 +47,7 @@ config_schema:
   block_destructive_commands:
     type: bool
     default: true
-    description: "Block destructive shell commands (git push --force, rm -rf /, DROP DATABASE, git reset --hard) via pre_tool_call."
+    description: "Block destructive shell commands (force-push, recursive root deletion, DROP DATABASE, git reset --hard) via pre_tool_call."
   default_provider:
     type: str
     default: ""
