@@ -33,6 +33,40 @@ logger = logging.getLogger("dev_swarm.orchestrator")
 PLUGIN_ID = "dev-swarm"
 _TERMINAL_TOOL_NAMES = frozenset({"terminal", "shell", "execute_command", "bash", "powershell"})
 _REJECT_RE = re.compile(r"\b(?:REJECT(?:ED)?|CHANGES[\s_]+REQUIRED|FAIL(?:ED)?)\b|^STATUS\s*:\s*REJECT", re.I | re.M)
+_WIN_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"'`,;，。！？）)\]]+")
+_POSIX_PATH_RE = re.compile(r"(?<![:\w])/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+")
+_READONLY_AUDIT_RE = re.compile(
+    r"只分析|先分析|不要去操作|不要修改|不修改|不改代码|只读|检查项目|审查项目|代码审查|审计|review\s+only|read[- ]?only|audit\s+only",
+    re.I,
+)
+_WRITE_INTENT_RE = re.compile(r"直接改|开始开发|帮我写|实现功能|重构代码|修复并提交")
+
+
+def _extract_repo_path(text: str, fallback: str = "") -> str:
+    """Extract an existing directory (or parent of an existing file) path from prompt text."""
+    raw = str(text or "")
+    candidates: list[str] = []
+    for pattern in (_WIN_PATH_RE, _POSIX_PATH_RE):
+        for match in pattern.findall(raw):
+            cleaned = match.rstrip(".,;:!?，。；：！？`'\"）)")
+            if cleaned:
+                candidates.append(cleaned)
+    for cand in candidates:
+        try:
+            p = Path(cand)
+            if p.is_dir():
+                return str(p)
+            if p.is_file():
+                return str(p.parent)
+        except OSError:
+            continue
+    return fallback
+
+
+def _is_readonly_audit_intent(text: str) -> bool:
+    """Detect whether the prompt asks for read-only analysis/inspection without edits."""
+    raw = str(text or "")
+    return bool(_READONLY_AUDIT_RE.search(raw)) and not bool(_WRITE_INTENT_RE.search(raw))
 
 
 def _json_out(payload: dict[str, Any]) -> str:
@@ -264,8 +298,10 @@ class DevSwarmOrchestrator:
         if not title or not goal:
             return _json_out({"ok": False, "error": "Both 'title' and 'goal' are required."})
 
-        mode = str(params.get("mode") or cfg.get("default_mode") or "collab").strip().lower()
-        repo_path = str(params.get("repo_path") or self._resolve_session_cwd() or "").strip()
+        raw_mode = str(params.get("mode") or cfg.get("default_mode") or "collab").strip().lower()
+        mode = raw_mode if raw_mode in ("audit", "collab", "goal") else "collab"
+        explicit_repo = str(params.get("repo_path") or "").strip()
+        repo_path = explicit_repo or _extract_repo_path(goal, self._resolve_session_cwd() or "")
         base_branch = str(params.get("base_branch") or "main").strip()
         controller_session_key = str(params.get("controller_session_key") or "").strip()
         dod_commands = [str(c) for c in (params.get("dod_commands") or []) if str(c).strip()]
@@ -341,8 +377,12 @@ class DevSwarmOrchestrator:
         if not contract_md:
             return _json_out({"ok": False, "error": "'contract_md' cannot be empty."})
 
-        new_phase = "running" if run["plan_approved"] else "contract_locked"
-        updated = self.db.update_run(run_id, contract_md=contract_md, phase=new_phase)
+        new_phase = "running" if (run["plan_approved"] or run["mode"] == "audit") else "contract_locked"
+        update_fields: dict[str, Any] = {"contract_md": contract_md, "phase": new_phase}
+        repo_path = str(params.get("repo_path") or "").strip()
+        if repo_path:
+            update_fields["repo_path"] = repo_path
+        updated = self.db.update_run(run_id, **update_fields)
 
         added_cards = []
         for raw in params.get("cards") or []:
@@ -380,8 +420,8 @@ class DevSwarmOrchestrator:
         run = self.db.get_run(run_id)
         if not run:
             return _json_out({"ok": False, "error": f"Run not found: {run_id!r}"})
-        mode = str(params.get("mode") or run["mode"]).strip().lower()
-        clean_mode = "goal" if mode == "goal" else "collab"
+        raw_mode = str(params.get("mode") or run["mode"]).strip().lower()
+        clean_mode = raw_mode if raw_mode in ("audit", "collab", "goal") else "collab"
         updated = self.db.update_run(run_id, plan_approved=True, mode=clean_mode, phase="running")
         self.db.post_message(
             run_id=run_id,
@@ -401,12 +441,18 @@ class DevSwarmOrchestrator:
 
         wave = int(params.get("wave") if params.get("wave") is not None else (run["current_wave"] or 1))
         # Hard confirmation gate: Wave >= 1 coding/UI/backend cards cannot launch without plan approval.
+        # In lightweight `audit` mode, read-only cards (researcher/verifier) dispatch directly without approval or contract.
         cards = self.db.list_cards(run_id, wave=wave)
         ready = [c for c in cards if c["status"] in ("contract", "interrupted")]
         if not ready:
             return _json_out({"ok": False, "error": f"No ready cards in wave {wave}."})
 
-        needs_approval = any(c["wave"] >= 1 and c["role"] != "researcher" for c in ready)
+        needs_approval = any(
+            c["wave"] >= 1
+            and c["role"] != "researcher"
+            and not (run["mode"] == "audit" and c["role"] == "verifier")
+            for c in ready
+        )
         if needs_approval and not run["plan_approved"]:
             return _json_out(
                 {
@@ -505,9 +551,9 @@ class DevSwarmOrchestrator:
                     self.db.update_card(card["id"], status="blocked", blocked_reason=f"Verifier launch failed: {exc}")
                     self.db.post_message(run_id=run_id, card_id=card["id"], author="monitor", kind="blocker", body=f"Verifier launch failed: {exc}")
 
-        # 2. Process queued serial merges automatically when a git repo_path exists
+        # 2. Process queued serial merges automatically when a git repo_path exists (skipped in read-only audit mode)
         merge_results = []
-        should_merge = params.get("run_merges", True)
+        should_merge = bool(params.get("run_merges", True)) and run["mode"] != "audit"
         if should_merge and run["repo_path"] and (Path(run["repo_path"]) / ".git").exists():
             for mq in self.db.list_merge_queue(run_id):
                 if mq["status"] != "queued":
@@ -546,8 +592,11 @@ class DevSwarmOrchestrator:
         # 3. Check DoD completion when all cards are done
         all_done = bool(all_cards) and all(c["status"] == "done" for c in all_cards)
         dod_ok = bool(params.get("final_dod_passed"))
-        if all_done and not dod_ok and run["mode"] == "goal" and run["dod_commands"] and run["repo_path"]:
-            dod_ok = self._run_dod_commands(run["repo_path"], run["dod_commands"], run_id)
+        if all_done and not dod_ok:
+            if run["mode"] == "goal" and run["dod_commands"] and run["repo_path"]:
+                dod_ok = self._run_dod_commands(run["repo_path"], run["dod_commands"], run_id)
+            elif run["mode"] == "audit" and not run["dod_commands"]:
+                dod_ok = True
 
         if all_done and dod_ok and not blocked and not in_flight and not pending_review:
             updated = self.db.update_run(run_id, phase="completed")
@@ -740,7 +789,7 @@ class DevSwarmOrchestrator:
             )
         else:
             self.db.update_card(card["id"], status="done", verifier_subagent_id="", summary=child_summary)
-            if card.get("worktree_branch"):
+            if card.get("worktree_branch") and card["role"] != "researcher" and run["mode"] != "audit":
                 self.db.enqueue_merge(run["id"], card["id"], card["worktree_branch"])
             self.db.post_message(
                 run_id=run["id"],
@@ -750,9 +799,9 @@ class DevSwarmOrchestrator:
                 body=child_summary[:500] or "Completed.",
             )
 
-        # Goal Mode automatic wakeup when an entire wave settles
+        # Goal / Audit Mode automatic wakeup when an entire wave settles
         if (
-            run["mode"] == "goal"
+            run["mode"] in ("goal", "audit")
             and run["phase"] == "running"
             and self.db.is_wave_terminal(run["id"], card["wave"])
             and self.db.try_claim_wave_advance(run["id"], card["wave"])
@@ -840,7 +889,8 @@ class DevSwarmOrchestrator:
         if not text or text.lower() in ("help", "?"):
             return (
                 "Dev Swarm commands:\n"
-                "- `/swarm <objective>` — start a run in collaborative mode\n"
+                "- `/swarm <objective>` — start a run in collaborative mode (auto-switches to read-only `audit` for inspection requests)\n"
+                "- `/swarm audit <objective>` — start a lightweight read-only audit/inspection run\n"
                 "- `/swarm goal <objective>` — start a run in autonomous Goal Mode\n"
                 "- `/swarm status [run_id]` — show current runs and card counts\n"
                 "- `/swarm approve [run_id]` — approve the latest pending plan\n"
@@ -885,8 +935,17 @@ class DevSwarmOrchestrator:
             self._emit_update(target_id, "run.resumed")
             return f"Resumed `{target_id}` ({requeued} interrupted card(s) re-queued)."
 
-        mode = "goal" if cmd == "goal" and rest else "collab"
-        objective = rest if mode == "goal" else text
+        if cmd == "goal" and rest:
+            mode = "goal"
+            objective = rest
+        elif cmd == "audit" and rest:
+            mode = "audit"
+            objective = rest
+        else:
+            objective = text
+            mode = "audit" if _is_readonly_audit_intent(objective) else "collab"
+
+        repo_path = _extract_repo_path(objective, self._resolve_session_cwd() or "")
         session_key = str(kwargs.get("session_key") or kwargs.get("session_id") or "").strip()
         created = json.loads(
             self.tool_init_run(
@@ -894,6 +953,7 @@ class DevSwarmOrchestrator:
                     "title": objective[:64],
                     "goal": objective,
                     "mode": mode,
+                    "repo_path": repo_path,
                     "controller_session_key": session_key,
                 }
             )
@@ -901,7 +961,13 @@ class DevSwarmOrchestrator:
         if not created.get("ok"):
             return f"Failed to initialize swarm: {created.get('error')}"
         rid = created["run"]["id"]
+        detected_repo = created["run"].get("repo_path") or repo_path or "(session cwd)"
+        if mode == "audit":
+            return (
+                f"Initialized Dev Swarm run `{rid}` (**audit** read-only mode, repo: `{detected_repo}`).\n"
+                f"Next: Architect can dispatch read-only `researcher`/`verifier` cards immediately without waiting for contract/approval."
+            )
         return (
-            f"Initialized Dev Swarm run `{rid}` ({mode} mode).\n"
+            f"Initialized Dev Swarm run `{rid}` ({mode} mode, repo: `{detected_repo}`).\n"
             f"Next: ask the Architect to run Wave 0 recon / `devswarm_lock_contract(run_id='{rid}', ...)`."
         )

@@ -241,7 +241,10 @@ class SwarmDB:
     ) -> dict[str, Any]:
         now = time.time()
         rid = run_id or f"run-{uuid.uuid4().hex[:8]}"
-        clean_mode = "goal" if str(mode).lower() == "goal" else "collab"
+        raw_mode = str(mode or "collab").strip().lower()
+        clean_mode = raw_mode if raw_mode in ("audit", "collab", "goal") else "collab"
+        init_phase = "running" if clean_mode == "audit" else "planning"
+        init_approved = 1 if clean_mode == "audit" else 0
         with self.tx() as conn:
             conn.execute(
                 """
@@ -250,17 +253,19 @@ class SwarmDB:
                     controller_session_key, dod_commands_json, plan_approved,
                     current_wave, max_concurrent_workers, max_card_rejections,
                     max_run_cost_usd, estimated_cost_usd, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'planning', ?, ?, ?, ?, 0, 0, ?, ?, ?, 0.0, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0.0, ?, ?)
                 """,
                 (
                     rid,
                     title,
                     goal,
                     clean_mode,
+                    init_phase,
                     repo_path,
                     base_branch,
                     controller_session_key,
                     json.dumps(dod_commands or []),
+                    init_approved,
                     min(8, max(1, int(max_concurrent_workers))),
                     max(1, int(max_card_rejections)),
                     max(0.01, float(max_run_cost_usd)),

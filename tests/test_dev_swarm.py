@@ -426,6 +426,141 @@ class TestFastApiAndDesktopPlugin(unittest.TestCase):
         self.assertEqual(retry_resp.status_code, 200)
         self.assertEqual(retry_resp.json()["merge"]["status"], "queued")
 
+    def test_empty_run_approve_guard_and_session_bind(self) -> None:
+        create_resp = self.client.post(
+            "/api/plugins/dev-swarm/runs",
+            json={
+                "title": "Empty Run",
+                "goal": "Analyze architecture first",
+                "mode": "collab",
+            },
+        )
+        self.assertEqual(create_resp.status_code, 200)
+        rid = create_resp.json()["run"]["id"]
+
+        bind_resp = self.client.post(
+            f"/api/plugins/dev-swarm/runs/{rid}/session",
+            json={"controller_session_key": "ses_bound_42"},
+        )
+        self.assertEqual(bind_resp.status_code, 200)
+        self.assertEqual(bind_resp.json()["run"]["controller_session_key"], "ses_bound_42")
+
+        app_resp = self.client.post(f"/api/plugins/dev-swarm/runs/{rid}/approve", json={})
+        self.assertEqual(app_resp.status_code, 200)
+        payload = app_resp.json()
+        self.assertEqual(payload["run"]["mode"], "collab")
+        self.assertEqual(payload["card_count"], 0)
+        self.assertTrue(payload["woke_controller"])
+        wake_text = self.orch.ctx.injected_messages[-1][0]
+        self.assertIn("has 0 cards yet", wake_text)
+        self.assertIn("devswarm_lock_contract", wake_text)
+
+
+class TestAuditModeAndV04Fixes(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = SwarmDB(Path(self.tmp.name) / "v4.db")
+        self.ctx = _FakePluginContext()
+        self.orch = DevSwarmOrchestrator(
+            db=self.db,
+            ctx=self.ctx,
+            broadcaster=lambda *a: None,
+        )
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_repo_path_extraction_and_readonly_intent(self) -> None:
+        extract_repo_path = PKG.core.orchestrator._extract_repo_path
+        is_readonly = PKG.core.orchestrator._is_readonly_audit_intent
+
+        sample_file = Path(self.tmp.name) / "main.py"
+        sample_file.write_text("print('ok')\n", encoding="utf-8")
+
+        self.assertEqual(
+            extract_repo_path(f"我想优化一下项目，先分析 {self.tmp.name}，不要去操作", fallback="C:\\fallback"),
+            self.tmp.name,
+        )
+        self.assertEqual(
+            extract_repo_path(f"请检查 {sample_file} 的问题", fallback="C:\\fallback"),
+            self.tmp.name,
+        )
+        self.assertEqual(
+            extract_repo_path("请分析 Z:\\definitely_nonexistent_dir_12345 的结构", fallback="C:\\fallback"),
+            "C:\\fallback",
+        )
+
+        self.assertTrue(is_readonly("我想优化一下项目，先分析 E:\\vscode\\pearl-walle，不要去操作"))
+        self.assertTrue(is_readonly("只读审查一下代码安全风险"))
+        self.assertFalse(is_readonly("帮我写一个登录模块并用 TDD 实现功能"))
+        self.assertFalse(is_readonly("重构代码并修复并提交"))
+
+    def test_slash_auto_audit_and_end_to_end_lightweight_audit_flow(self) -> None:
+        out_audit = self.orch.handle_slash_command(
+            f"我想优化一下项目，先分析 {self.tmp.name}，不要去操作",
+            session_key="ses_audit_1",
+        )
+        self.assertIn("audit", out_audit)
+        run = self.db.list_runs()[0]
+        self.assertEqual(run["mode"], "audit")
+        self.assertEqual(run["phase"], "running")
+        self.assertTrue(run["plan_approved"])
+        self.assertEqual(run["repo_path"], self.tmp.name)
+
+        # Normal coding prompt without 'goal' stays in collab mode
+        self.orch.handle_slash_command("实现用户登录页面", session_key="ses_collab_1")
+        collab_run = self.db.list_runs()[0]
+        self.assertEqual(collab_run["mode"], "collab")
+        self.assertEqual(collab_run["phase"], "planning")
+
+        # Audit mode: Wave 1 verifier/researcher cards dispatch without contract or approval gate
+        # and devswarm_lock_contract can also update repo_path if needed.
+        new_repo = Path(self.tmp.name) / "subproj"
+        new_repo.mkdir()
+        lock_res = json.loads(
+            self.orch.tool_lock_contract(
+                {
+                    "run_id": run["id"],
+                    "contract_md": "Read-only architecture & security audit.",
+                    "repo_path": str(new_repo),
+                    "cards": [
+                        {"role": "researcher", "title": "Arch Recon", "goal": "Inspect layout", "wave": 1},
+                        {"role": "verifier", "title": "Security Audit", "goal": "Audit secrets", "wave": 1},
+                    ],
+                }
+            )
+        )
+        self.assertTrue(lock_res["ok"])
+        self.assertEqual(lock_res["run"]["repo_path"], str(new_repo))
+
+        disp = json.loads(self.orch.tool_dispatch_wave({"run_id": run["id"], "wave": 1}))
+        self.assertTrue(disp["ok"])
+        self.assertEqual(len(disp["launched"]), 2)
+
+        for idx, item in enumerate(disp["launched"], start=1):
+            csid = f"cs_audit_{idx}"
+            self.orch.hook_subagent_start(
+                child_subagent_id=item["subagent_id"],
+                child_session_id=csid,
+                parent_session_id="ses_parent_1",
+            )
+            self.orch.hook_subagent_stop(
+                child_session_id=csid,
+                child_status="completed",
+                child_summary="Audit report complete. VERDICT: APPROVE",
+            )
+
+        # Audit mode MUST NOT enqueue merges and MUST wake controller once wave settles
+        self.assertEqual(len(self.db.list_merge_queue(run["id"])), 0)
+        self.assertEqual(len(self.ctx.injected_messages), 1)
+        self.assertEqual(self.ctx.injected_messages[0][2]["session_key"], "ses_audit_1")
+
+        # Advance completes audit run automatically without needing dod_commands
+        adv = json.loads(self.orch.tool_advance({"run_id": run["id"]}))
+        self.assertTrue(adv["ok"])
+        self.assertEqual(adv["run"]["phase"], "completed")
+
 
 class TestSameCardVerifierLoopWatchdogAndSlash(unittest.TestCase):
     def setUp(self) -> None:

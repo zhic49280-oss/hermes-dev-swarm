@@ -93,7 +93,7 @@ class ApproveBody(BaseModel):
 class CreateRunBody(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     goal: str = Field(..., min_length=1, max_length=8000)
-    mode: str = Field(default="collab", pattern="^(collab|goal)$")
+    mode: str = Field(default="collab", pattern="^(audit|collab|goal)$")
     repo_path: str = ""
     base_branch: str = "main"
     controller_session_key: str = ""
@@ -101,7 +101,11 @@ class CreateRunBody(BaseModel):
 
 
 class ModeBody(BaseModel):
-    mode: str = Field(..., pattern="^(collab|goal)$")
+    mode: str = Field(..., pattern="^(audit|collab|goal)$")
+
+
+class SessionBindBody(BaseModel):
+    controller_session_key: str = Field(..., min_length=1, max_length=200)
 
 
 class ReplyBody(BaseModel):
@@ -110,7 +114,7 @@ class ReplyBody(BaseModel):
 
 @router.get("/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "plugin": "dev-swarm", "version": "0.2.0"}
+    return {"ok": True, "plugin": "dev-swarm", "version": "0.4.0"}
 
 
 @router.get("/runs")
@@ -126,11 +130,12 @@ def create_run(body: CreateRunBody) -> dict[str, Any]:
 
     orch_mod = import_module(f"{pkg.__name__}.core.orchestrator")
     cfg, _ = orch_mod.load_plugin_runtime_config()
+    repo_path = body.repo_path.strip() or orch_mod._extract_repo_path(body.goal, "")
     run = db.create_run(
         title=body.title.strip(),
         goal=body.goal.strip(),
         mode=body.mode,
-        repo_path=body.repo_path.strip(),
+        repo_path=repo_path,
         base_branch=(body.base_branch or "main").strip(),
         controller_session_key=body.controller_session_key.strip(),
         dod_commands=[c.strip() for c in body.dod_commands if str(c).strip()],
@@ -179,22 +184,45 @@ def approve_run(run_id: str, body: Optional[ApproveBody] = Body(default=None)) -
     run = db.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
-    mode = (body.mode if body and body.mode else run["mode"]).strip().lower()
-    clean_mode = "goal" if mode == "goal" else "collab"
+    raw_mode = (body.mode if body and body.mode else run["mode"]).strip().lower()
+    clean_mode = raw_mode if raw_mode in ("audit", "collab", "goal") else "collab"
+    cards = db.list_cards(run_id)
     updated = db.update_run(run_id, plan_approved=True, mode=clean_mode, phase="running")
-    db.post_message(
-        run_id=run_id,
-        author="human",
-        kind="human",
-        body=f"Plan approved from War Room ({clean_mode} mode). Dispatching Wave 1.",
-    )
-    woke = _wake_controller(
-        orch,
-        updated,
-        f"Plan approved for run {run_id} in {clean_mode} mode. Call devswarm_dispatch_wave(run_id='{run_id}') now.",
-    )
+    if len(cards) == 0:
+        db.post_message(
+            run_id=run_id,
+            author="human",
+            kind="human",
+            body=f"Plan approved from War Room ({clean_mode} mode). Asking Architect to plan and create cards first.",
+        )
+        wake_msg = (
+            f"Run {run_id} ({clean_mode} mode) is approved but has 0 cards yet. "
+            f"First analyze the goal and create cards via devswarm_lock_contract(run_id='{run_id}', ...) "
+            f"(set repo_path if needed), then call devswarm_dispatch_wave(run_id='{run_id}')."
+        )
+    else:
+        db.post_message(
+            run_id=run_id,
+            author="human",
+            kind="human",
+            body=f"Plan approved from War Room ({clean_mode} mode). Dispatching Wave 1.",
+        )
+        wake_msg = f"Plan approved for run {run_id} in {clean_mode} mode. Call devswarm_dispatch_wave(run_id='{run_id}') now."
+    woke = _wake_controller(orch, updated, wake_msg)
     _broadcast_updated(run_id, "run.approved", orch)
-    return {"ok": True, "run": updated, "woke_controller": woke}
+    return {"ok": True, "run": updated, "card_count": len(cards), "woke_controller": woke}
+
+
+@router.patch("/runs/{run_id}/session")
+@router.post("/runs/{run_id}/session")
+def bind_run_session(run_id: str, body: SessionBindBody) -> dict[str, Any]:
+    db, orch, _ = _get_runtime()
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    updated = db.update_run(run_id, controller_session_key=body.controller_session_key.strip())
+    _broadcast_updated(run_id, "run.session_bound", orch)
+    return {"ok": True, "run": updated}
 
 
 @router.post("/runs/{run_id}/mode")
@@ -277,7 +305,7 @@ def reply_to_card(run_id: str, card_id: str, body: ReplyBody) -> dict[str, Any]:
         body=f"Reply to `{card['title']}`: {body.reply.strip()}",
     )
     woke = False
-    if run["mode"] == "goal":
+    if run["mode"] in ("goal", "audit"):
         woke = _wake_controller(
             orch,
             run,

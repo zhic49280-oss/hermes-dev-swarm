@@ -20,16 +20,16 @@ def _tool_schemas(orch: DevSwarmOrchestrator) -> list[tuple[str, str, dict, obje
     return [
         (
             "devswarm_init_run",
-            "Initialize a dev-swarm run (collab or goal mode) with optional initial Wave 0/Wave 1 cards.",
+            "Initialize a dev-swarm run (audit, collab, or goal mode) with optional initial Wave 0/Wave 1 cards.",
             {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "Short run title"},
                     "goal": {"type": "string", "description": "Overall engineering objective & DoD"},
-                    "mode": {"type": "string", "enum": ["collab", "goal"], "default": "collab"},
+                    "mode": {"type": "string", "enum": ["audit", "collab", "goal"], "default": "collab"},
                     "repo_path": {"type": "string"},
                     "base_branch": {"type": "string", "default": "main"},
-                    "controller_session_key": {"type": "string", "description": "Durable ses_... key for Goal Mode wakeups"},
+                    "controller_session_key": {"type": "string", "description": "Durable ses_... key for Goal/Audit wakeups"},
                     "dod_commands": {"type": "array", "items": {"type": "string"}},
                     "cards": {"type": "array", "items": {"type": "object"}},
                 },
@@ -39,12 +39,13 @@ def _tool_schemas(orch: DevSwarmOrchestrator) -> list[tuple[str, str, dict, obje
         ),
         (
             "devswarm_lock_contract",
-            "Lock the API/schema contract and file-ownership boundaries for a swarm run.",
+            "Lock the API/schema contract (or audit scope) and file-ownership boundaries for a swarm run.",
             {
                 "type": "object",
                 "properties": {
                     "run_id": {"type": "string"},
                     "contract_md": {"type": "string"},
+                    "repo_path": {"type": "string", "description": "Optional repository path override if the run initialized with a fallback cwd"},
                     "cards": {"type": "array", "items": {"type": "object"}},
                 },
                 "required": ["run_id", "contract_md"],
@@ -58,7 +59,7 @@ def _tool_schemas(orch: DevSwarmOrchestrator) -> list[tuple[str, str, dict, obje
                 "type": "object",
                 "properties": {
                     "run_id": {"type": "string"},
-                    "mode": {"type": "string", "enum": ["collab", "goal"]},
+                    "mode": {"type": "string", "enum": ["audit", "collab", "goal"]},
                 },
                 "required": ["run_id"],
             },
@@ -159,5 +160,5 @@ def register(ctx) -> None:
         "swarm",
         orch.handle_slash_command,
         description="Start or control Dev Swarm multi-agent development runs",
-        args_hint="<goal|status|approve|pause|resume|objective>",
+        args_hint="<audit|goal|status|approve|pause|resume|objective>",
     )
