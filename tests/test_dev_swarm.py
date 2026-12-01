@@ -406,6 +406,192 @@ class TestFastApiAndDesktopPlugin(unittest.TestCase):
     def test_aux_tasks_count(self) -> None:
         self.assertEqual(len(AUXILIARY_TASK_SPECS), 5)
 
+    def test_post_runs_and_merge_retry_endpoints(self) -> None:
+        create_resp = self.client.post(
+            "/api/plugins/dev-swarm/runs",
+            json={
+                "title": "New UI Run",
+                "goal": "Create run from War Room",
+                "mode": "goal",
+                "dod_commands": ["pytest -q"],
+            },
+        )
+        self.assertEqual(create_resp.status_code, 200)
+        rid = create_resp.json()["run"]["id"]
+        self.assertEqual(create_resp.json()["run"]["mode"], "goal")
+
+        mq = self.db.enqueue_merge(rid, "c-1", "hermes-subagent/subagent-abc")
+        self.db.update_merge_status(mq["id"], "conflict", "merge conflict")
+        retry_resp = self.client.post(f"/api/plugins/dev-swarm/runs/{rid}/merges/{mq['id']}/retry")
+        self.assertEqual(retry_resp.status_code, 200)
+        self.assertEqual(retry_resp.json()["merge"]["status"], "queued")
+
+
+class TestSameCardVerifierLoopWatchdogAndSlash(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = SwarmDB(Path(self.tmp.name) / "v2.db")
+        self.ctx = _FakePluginContext()
+        self.orch = DevSwarmOrchestrator(
+            db=self.db,
+            ctx=self.ctx,
+            broadcaster=lambda *a: None,
+            config_loader=lambda: (
+                {
+                    "default_mode": "collab",
+                    "max_concurrent_workers": 6,
+                    "max_card_rejections": 3,
+                    "max_run_cost_usd": 5.0,
+                    "watchdog_timeout_seconds": 60,
+                    "block_destructive_commands": True,
+                    "default_provider": "nous",
+                    "default_model": "deepseek/deepseek-v4.1-flash-1017",
+                },
+                {},
+            ),
+        )
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_same_card_verifier_reject_and_approve_loop_with_goal_wakeups(self) -> None:
+        init = json.loads(
+            self.orch.tool_init_run(
+                {
+                    "title": "Same Card QA",
+                    "goal": "Build UI",
+                    "mode": "goal",
+                    "controller_session_key": "ses_arch",
+                    "cards": [{"role": "frontend", "title": "Button UI", "goal": "Render button", "wave": 1}],
+                }
+            )
+        )
+        rid = init["run"]["id"]
+        cid = init["cards"][0]["id"]
+        self.orch.tool_approve_run({"run_id": rid, "mode": "goal"})
+
+        # 1. Dispatch developer
+        disp1 = json.loads(self.orch.tool_dispatch_wave({"run_id": rid, "wave": 1}))
+        dev_sa1 = disp1["launched"][0]["subagent_id"]
+        self.orch.hook_subagent_start(child_subagent_id=dev_sa1, child_session_id="cs_dev1", parent_session_id="ses_parent_1")
+        self.orch.hook_subagent_stop(child_session_id="cs_dev1", child_status="completed", child_summary="UI implemented.")
+        self.assertEqual(self.db.get_card(cid)["status"], "review")
+        self.assertEqual(len(self.ctx.injected_messages), 1)
+
+        # 2. tool_advance automatically launches verifier on SAME card!
+        adv1 = json.loads(self.orch.tool_advance({"run_id": rid}))
+        self.assertEqual(len(adv1["launched_verifiers"]), 1)
+        ver_sa1 = adv1["launched_verifiers"][0]["subagent_id"]
+        self.assertEqual(self.db.get_card(cid)["verifier_subagent_id"], ver_sa1)
+
+        # 3. Verifier REJECTS -> same card returns to 'contract' with stage='rejection', NOT 'done'!
+        self.orch.hook_subagent_start(child_subagent_id=ver_sa1, child_session_id="cs_ver1", parent_session_id="ses_parent_1")
+        self.orch.hook_subagent_stop(child_session_id="cs_ver1", child_status="completed", child_summary="VERDICT: REJECT: Missing aria-label")
+        c_after_rej = self.db.get_card(cid)
+        self.assertEqual(c_after_rej["status"], "contract")
+        self.assertEqual(c_after_rej["stage"], "rejection")
+        self.assertEqual(c_after_rej["rejections"], 1)
+        self.assertEqual(c_after_rej["verifier_subagent_id"], "")
+        # Post-verification wakeup MUST fire again (2nd wakeup total)!
+        self.assertEqual(len(self.ctx.injected_messages), 2)
+
+        # 4. Developer retries -> Verifier approves -> card becomes 'done' AND enqueues into merge_queue!
+        adv2 = json.loads(self.orch.tool_advance({"run_id": rid}))
+        dev_sa2 = adv2["launched"][0]["subagent_id"]
+        self.orch.hook_subagent_start(child_subagent_id=dev_sa2, child_session_id="cs_dev2", parent_session_id="ses_parent_1")
+        self.orch.hook_subagent_stop(child_session_id="cs_dev2", child_status="completed", child_summary="Added aria-label.")
+        adv3 = json.loads(self.orch.tool_advance({"run_id": rid}))
+        ver_sa2 = adv3["launched_verifiers"][0]["subagent_id"]
+        self.orch.hook_subagent_start(child_subagent_id=ver_sa2, child_session_id="cs_ver2", parent_session_id="ses_parent_1")
+        self.orch.hook_subagent_stop(child_session_id="cs_ver2", child_status="completed", child_summary="VERDICT: APPROVE")
+
+        self.assertEqual(self.db.get_card(cid)["status"], "done")
+        merges = self.db.list_merge_queue(rid)
+        self.assertEqual(len(merges), 1)
+        self.assertEqual(merges[0]["card_id"], cid)
+
+    def test_watchdog_stall_controller_cost_and_slash_commands(self) -> None:
+        # /swarm goal command creates run
+        out = self.orch.handle_slash_command("goal Rewrite legacy router", session_key="ses_slash_ctrl")
+        self.assertIn("Initialized Dev Swarm run", out)
+        runs = self.db.list_runs()
+        rid = runs[0]["id"]
+        self.assertEqual(runs[0]["mode"], "goal")
+
+        # Controller session cost tracking
+        self.orch.hook_post_api_request(
+            session_id="ses_slash_ctrl",
+            model="claude-opus",
+            usage={"input_tokens": 1000, "output_tokens": 500, "total_cost_usd": 0.12},
+        )
+        self.assertAlmostEqual(self.db.get_run(rid)["estimated_cost_usd"], 0.12, places=4)
+
+        # Watchdog flags stalled developing card
+        c = self.db.create_card(run_id=rid, role="backend", title="Stalled Card", goal="Loop", status="developing")
+        with self.db.tx() as conn:
+            conn.execute("UPDATE cards SET last_activity_at = last_activity_at - 300 WHERE id = ?", (c["id"],))
+        stalled = self.db.check_stalled_cards(rid, 60, mark_blocked=True)
+        self.assertEqual(len(stalled), 1)
+        self.assertEqual(self.db.get_card(c["id"])["status"], "blocked")
+        self.assertIn("Watchdog timeout", self.db.get_card(c["id"])["blocked_reason"])
+
+        status_text = self.orch.handle_slash_command("status")
+        self.assertIn(rid, status_text)
+
+
+class TestRealGitMergeQueue(unittest.TestCase):
+    def test_serial_merge_clean_and_conflict(self) -> None:
+        process_merge_item = PKG.core.merge_queue.process_merge_item
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "test"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@local"], cwd=repo, check=True, capture_output=True)
+            (repo / "app.txt").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.txt"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            # Clean feature branch
+            subprocess.run(["git", "checkout", "-b", "hermes-subagent/subagent-001"], cwd=repo, check=True, capture_output=True)
+            (repo / "feature.txt").write_text("ok\n", encoding="utf-8")
+            subprocess.run(["git", "add", "feature.txt"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat 1"], cwd=repo, check=True, capture_output=True)
+
+            # Conflicting branch created from initial commit before merge
+            subprocess.run(["git", "checkout", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "-b", "hermes-subagent/subagent-002"], cwd=repo, check=True, capture_output=True)
+            (repo / "app.txt").write_text("branch-2-edit\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.txt"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "edit 2"], cwd=repo, check=True, capture_output=True)
+
+            # Advance main with a conflicting change on app.txt
+            subprocess.run(["git", "checkout", "main"], cwd=repo, check=True, capture_output=True)
+            (repo / "app.txt").write_text("main-edit\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.txt"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "main edit"], cwd=repo, check=True, capture_output=True)
+
+            # 1. Clean branch rebases + verifies + merges into main
+            res_ok = process_merge_item(
+                repo_path=str(repo),
+                base_branch="main",
+                branch="hermes-subagent/subagent-001",
+                verify_cmd="git status --short",
+            )
+            self.assertTrue(res_ok["ok"], res_ok)
+            self.assertEqual(res_ok["status"], "merged")
+            self.assertTrue((repo / "feature.txt").is_file())
+
+            # 2. Conflicting branch returns 'conflict' and cleanly aborts rebase leaving main intact
+            res_conflict = process_merge_item(
+                repo_path=str(repo),
+                base_branch="main",
+                branch="hermes-subagent/subagent-002",
+            )
+            self.assertFalse(res_conflict["ok"])
+            self.assertEqual(res_conflict["status"], "conflict")
+            self.assertEqual((repo / "app.txt").read_text(encoding="utf-8"), "main-edit\n")
+
 
 if __name__ == "__main__":
     unittest.main()

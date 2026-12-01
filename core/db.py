@@ -451,6 +451,7 @@ class SwarmDB:
         return self._hydrate_card(row) if row else None
 
     def is_wave_terminal(self, run_id: str, wave: int) -> bool:
+        """True when no subagent (developer or verifier) is currently in-flight for *wave*."""
         cards = self.list_cards(run_id, wave=wave)
         if not cards:
             return False
@@ -458,8 +459,6 @@ class SwarmDB:
             if c["status"] == "developing":
                 return False
             if c["status"] == "review" and str(c.get("verifier_subagent_id") or "").strip():
-                return False
-            if c["status"] not in ("done", "review", "blocked", "interrupted"):
                 return False
         return True
 
