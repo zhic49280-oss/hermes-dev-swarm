@@ -122,9 +122,13 @@ class CreateCardBody(BaseModel):
     auto_wake: bool = False
 
 
+class BatchDeleteRunsBody(BaseModel):
+    run_ids: list[str] = Field(..., min_length=1)
+
+
 @router.get("/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "plugin": "dev-swarm", "version": "0.5.0"}
+    return {"ok": True, "plugin": "dev-swarm", "version": "0.7.0"}
 
 
 @router.get("/runs")
@@ -188,7 +192,23 @@ def get_run_detail(run_id: str) -> dict[str, Any]:
     }
 
 
+@router.post("/runs/batch-delete")
+def batch_delete_runs_endpoint(body: BatchDeleteRunsBody) -> dict[str, Any]:
+    db, orch, _ = _get_runtime()
+    deleted_ids: list[str] = []
+    for raw_id in body.run_ids:
+        rid = str(raw_id or "").strip()
+        if not rid:
+            continue
+        if db.delete_run(rid):
+            deleted_ids.append(rid)
+    if deleted_ids:
+        _broadcast_updated(deleted_ids[0], "run.deleted", orch)
+    return {"ok": True, "deleted": deleted_ids}
+
+
 @router.delete("/runs/{run_id}")
+@router.post("/runs/{run_id}/delete")
 def delete_run_endpoint(run_id: str) -> dict[str, Any]:
     db, orch, _ = _get_runtime()
     run = db.get_run(run_id)
@@ -344,6 +364,7 @@ def create_card_endpoint(run_id: str, body: CreateCardBody) -> dict[str, Any]:
 
 
 @router.delete("/runs/{run_id}/cards/{card_id}")
+@router.post("/runs/{run_id}/cards/{card_id}/delete")
 def delete_card_endpoint(run_id: str, card_id: str) -> dict[str, Any]:
     db, orch, _ = _get_runtime()
     run = db.get_run(run_id)

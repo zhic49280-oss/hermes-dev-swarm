@@ -95,6 +95,7 @@ def build_worker_context(
     contract_md: str = "",
     repo_path: Optional[str] = None,
     max_chars: int = DEFAULT_MAX_CHARS,
+    recent_messages: Optional[list[Mapping[str, Any]]] = None,
 ) -> str:
     """Assemble the complete worker ``context`` payload within *max_chars*."""
     spec = get_role(role)
@@ -136,6 +137,22 @@ def build_worker_context(
         agents_block = "## Repository Rules (AGENTS.md Excerpt)\n\n" + agents_excerpt
         sections.append(agents_block)
         used += len(agents_block) + 4
+
+    if recent_messages and used < hard_cap - 400:
+        lines: list[str] = []
+        for msg in recent_messages[-8:]:
+            if not isinstance(msg, Mapping):
+                continue
+            author = str(msg.get("author") or "team").strip()
+            body = str(msg.get("body") or "").strip().replace("\n", " ")
+            if not body:
+                continue
+            lines.append(f"- **@{author}**: {_clip(body, 200, '...')}")
+        if lines:
+            team_budget = min(1500, max(300, (hard_cap - used) // 5))
+            team_block = "## Team Discussion Context (Recent Handoffs & Decisions)\n\n" + _clip("\n".join(lines), team_budget)
+            sections.append(team_block)
+            used += len(team_block) + 4
 
     skill_files = select_skill_files(spec.id, stage=stage, ui_mode=ui_mode)
     remaining = hard_cap - used - 64

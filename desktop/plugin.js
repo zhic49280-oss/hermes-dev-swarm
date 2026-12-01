@@ -1,20 +1,21 @@
 /**
- * Dev Swarm — Native Hermes Desktop War Room Plugin (v0.6).
+ * Dev Swarm — Native Hermes Desktop War Room Plugin (v0.7).
  *
  * Plain ESM (zero-build, no JSX syntax): imports strictly `@hermes/plugin-sdk`,
  * `react`, and `react/jsx-runtime`.
  *
- * Native Kanban fidelity + multi-agent orchestration:
- *   - Borderless `DropdownMenu` run switcher projected via `WorkspacePageHeaderControl`
- *   - Fixed 256px (`w-64 shrink-0`) columns + auto-collapsing vertical empty rails
- *   - Native card anatomy + dashed `+` card creation + multi-run tab strip
- *   - Persistent collapsible Architect Chat pane (`ctx.storage`), clean user prompts,
- *     default-collapsed tool-call groups (`ToolGroupRow`), and inflight session resume
+ * Architecture:
+ *   - Unified native Kanban workspace with always-resident first column
+ *     `TeamTriageColumn` (架构师分诊 + 团队真实协作交流 + 图片粘贴/拖拽/上传)
+ *   - Zero tool-call clutter inside chat/triage: all tool logs go to `操作日志` tab
+ *   - Lag-free syncing: 30s background polls, debounced event invalidation, 150ms delta throttle
+ *   - Real selectable multi-delete (`ManageRunsDialog` + card multi-select bar)
  */
 
 import {
   Badge,
   Button,
+  Checkbox,
   Codicon,
   Dialog,
   DialogContent,
@@ -97,7 +98,22 @@ const ROLE_META = {
     badge: 'V',
     label: '审查测试',
     chipClass: 'bg-amber-500/15 text-amber-600 dark:text-amber-300 ring-1 ring-amber-500/25'
+  },
+  monitor: {
+    badge: 'M',
+    label: '监控门禁',
+    chipClass: 'bg-rose-500/15 text-rose-600 dark:text-rose-300 ring-1 ring-rose-500/25'
   }
+}
+
+const KIND_LABELS = {
+  assignment: '认领',
+  contract: '契约',
+  progress: '汇报',
+  verdict: '审查',
+  blocker: '阻塞',
+  human: '确认',
+  system: '系统'
 }
 
 const MODE_LABELS = {
@@ -151,6 +167,13 @@ function formatElapsed(lastActivityAt) {
   return `${Math.floor(min / 60)}h`
 }
 
+function formatClock(ts) {
+  if (!ts) return ''
+  const d = new Date(Number(ts) * 1000)
+  if (Number.isNaN(d.getTime())) return ''
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
 function plainPreview(raw) {
   if (!raw) return ''
   return String(raw)
@@ -183,7 +206,7 @@ function buildArchitectEnvelope(run, storedSid, userGoal) {
   const sidHint = storedSid ? ` | controller_session_key: ${storedSid}` : ''
   const delegationRule =
     '严格分工协议：严禁由架构师本人执行大量 read_file / terminal / browser_exec 逐个扫库或审查！' +
-    '请第一时间通过 devswarm_lock_contract 创建只读侦察卡 (role="researcher") 并调用 devswarm_dispatch_wave 派发给子智能体并行分析，让任务卡实时呈现在右侧看板上。'
+    '请第一时间通过 devswarm_lock_contract 创建只读侦察卡 (role="researcher") 并调用 devswarm_dispatch_wave 派发给子智能体并行分析，让成员间的汇报与审查交接在团队协作流中实时推进。'
   const modeHint =
     run.mode === 'audit'
       ? '只读审查模式（audit）：直接派发 researcher/verifier 只读卡片，待波次完成后汇总报告，无需重型契约或代码修改。'
@@ -231,18 +254,22 @@ function parseSwarmInput(rawText, selectedMode) {
 
 function normalizeResumeState(res) {
   const rawMsgs = Array.isArray(res?.messages) ? res.messages : []
-  const normalized = []
+  const chatMessages = []
+  const tools = []
+  let baseTs = 0
   for (let i = 0; i < rawMsgs.length; i++) {
     const m = rawMsgs[i]
     if (!m) continue
+    const ts = typeof m.timestamp === 'number' && m.timestamp > 0 ? m.timestamp : baseTs + 0.001
+    baseTs = ts
     if (m.role === 'user') {
       const clean = stripSwarmEnvelope(m.text || m.content || '')
-      if (clean) normalized.push({ id: `m-${i}-${m.row_id || i}`, role: 'user', text: clean })
+      if (clean) chatMessages.push({ id: `m-${i}-${m.row_id || i}`, role: 'user', text: clean, ts })
     } else if (m.role === 'assistant') {
       const txt = String(m.text || m.content || '').trim()
-      if (txt) normalized.push({ id: `m-${i}-${m.row_id || i}`, role: 'assistant', text: txt })
+      if (txt) chatMessages.push({ id: `m-${i}-${m.row_id || i}`, role: 'assistant', text: txt, ts })
     } else if (m.role === 'tool' && m.name) {
-      normalized.push({ id: `t-${i}`, role: 'tool', name: m.name, context: m.context || '' })
+      tools.push({ id: `t-${i}`, name: m.name, context: m.context || '', ts })
     }
   }
 
@@ -251,38 +278,82 @@ function normalizeResumeState(res) {
   if (inflight) {
     const inflightUser = stripSwarmEnvelope(inflight.user || '')
     if (inflightUser) {
-      const hasSameUser = normalized.some(m => m.role === 'user' && m.text === inflightUser)
+      const hasSameUser = chatMessages.some(m => m.role === 'user' && m.text === inflightUser)
       if (!hasSameUser) {
-        normalized.push({ id: `inf-u-${normalized.length}`, role: 'user', text: inflightUser })
+        chatMessages.push({
+          id: `inf-u-${chatMessages.length}`,
+          role: 'user',
+          text: inflightUser,
+          ts: Date.now() / 1000
+        })
       }
     }
     inflightAssistant = String(inflight.assistant || '').trim()
   }
 
   return {
-    messages: normalized,
+    chatMessages,
+    tools,
     inflightAssistant,
     running: Boolean(res?.running)
   }
 }
 
-function groupChatItems(messages) {
-  const items = []
-  let currentGroup = null
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i]
-    if (m.role === 'tool') {
-      if (!currentGroup) {
-        currentGroup = { type: 'tool_group', id: `tg-${m.id || i}`, tools: [] }
-        items.push(currentGroup)
-      }
-      currentGroup.tools.push(m)
-    } else {
-      currentGroup = null
-      items.push({ type: 'message', id: m.id, message: m })
+function readImageFiles(fileList, onImages) {
+  const files = Array.from(fileList || []).filter(f => f && String(f.type || '').startsWith('image/'))
+  for (const file of files) {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '')
+      if (!dataUrl) return
+      onImages({
+        id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name || 'screenshot.png',
+        dataUrl
+      })
     }
+    reader.readAsDataURL(file)
   }
-  return items
+}
+
+async function deleteRunsRequest(ctx, runIds) {
+  const ids = Array.from(new Set((runIds || []).map(x => String(x || '').trim()).filter(Boolean)))
+  if (ids.length === 0) return { deleted: [] }
+  try {
+    return await ctx.rest('/runs/batch-delete', {
+      method: 'POST',
+      body: { run_ids: ids }
+    })
+  } catch (batchErr) {
+    const msg = String(batchErr?.message || batchErr || '')
+    if (!/404|405|not found|method not allowed/i.test(msg)) {
+      throw batchErr
+    }
+    const deleted = []
+    for (const rid of ids) {
+      try {
+        await ctx.rest(`/runs/${encodeURIComponent(rid)}/delete`, { method: 'POST' })
+      } catch (_postErr) {
+        await ctx.rest(`/runs/${encodeURIComponent(rid)}`, { method: 'DELETE' })
+      }
+      deleted.push(rid)
+    }
+    return { ok: true, deleted }
+  }
+}
+
+async function deleteCardRequest(ctx, runId, cardId) {
+  try {
+    return await ctx.rest(`/runs/${encodeURIComponent(runId)}/cards/${encodeURIComponent(cardId)}/delete`, {
+      method: 'POST'
+    })
+  } catch (err) {
+    const msg = String(err?.message || err || '')
+    if (!/404|405|not found|method not allowed/i.test(msg)) throw err
+    return ctx.rest(`/runs/${encodeURIComponent(runId)}/cards/${encodeURIComponent(cardId)}`, {
+      method: 'DELETE'
+    })
+  }
 }
 
 function openControllerSession(sessionKey) {
@@ -319,56 +390,19 @@ function MarkdownBox({ text, className = '' }) {
   return jsx('div', { className: `whitespace-pre-wrap break-words ${className}`, children: value })
 }
 
-function ToolGroupRow({ group }) {
-  const [open, setOpen] = useState(false)
-  const count = group.tools.length
-  const latest = group.tools[count - 1]
-  const latestLabel = latest
-    ? `${latest.name}${latest.context ? ` · ${latest.context}` : ''}`
-    : ''
-
-  return jsxs('div', {
-    className: 'rounded-md border border-border/60 bg-muted/35 text-[0.6875rem] text-muted-foreground',
-    children: [
-      jsxs('button', {
-        type: 'button',
-        onClick: () => setOpen(v => !v),
-        className: 'flex w-full min-w-0 items-center gap-1.5 px-2.5 py-1.5 text-left transition-colors hover:bg-muted/60 hover:text-foreground',
-        children: [
-          jsx(Codicon, { name: open ? 'chevron-down' : 'chevron-right', size: '0.75rem', className: 'shrink-0' }),
-          jsx('span', { className: 'shrink-0 font-medium text-foreground/80', children: `已调用 ${count} 次工具` }),
-          !open && latestLabel && jsx('span', { className: 'min-w-0 flex-1 truncate font-mono opacity-80', children: `（${latestLabel}）` })
-        ]
-      }),
-      open &&
-        jsx('div', {
-          className: 'flex max-h-56 flex-col gap-1 overflow-y-auto border-t border-border/50 px-2.5 py-1.5',
-          children: group.tools.map((t, idx) =>
-            jsxs(
-              'div',
-              {
-                className: 'flex min-w-0 items-center gap-1.5 font-mono text-[0.65rem]',
-                children: [
-                  jsx(StatusDot, { tone: 'good' }),
-                  jsx('span', { className: 'shrink-0 text-foreground/85', children: t.name }),
-                  t.context && jsx('span', { className: 'min-w-0 truncate text-muted-foreground', children: t.context })
-                ]
-              },
-              `${t.id}-${idx}`
-            )
-          )
-        })
-    ]
-  })
-}
-
 function useLiveSync(ctx) {
   const qc = useQueryClient()
+  const timerRef = useRef(null)
   useEffect(() => {
     const off = ctx.onEvent('plugin.dev-swarm.updated', () => {
-      qc.invalidateQueries({ queryKey: [ID] })
+      if (timerRef.current) clearTimeout(timerRef.current)
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null
+        qc.invalidateQueries({ queryKey: [ID] })
+      }, 300)
     })
     return () => {
+      if (timerRef.current) clearTimeout(timerRef.current)
       if (typeof off === 'function') off()
     }
   }, [ctx, qc])
@@ -378,7 +412,7 @@ function useRuns(ctx) {
   return useQuery({
     queryKey: [ID, 'runs'],
     queryFn: () => ctx.rest('/runs'),
-    refetchInterval: 4000,
+    refetchInterval: 30_000,
     retry: 1
   })
 }
@@ -388,7 +422,7 @@ function useRunDetail(ctx, runId) {
     queryKey: [ID, 'run', runId],
     queryFn: () => ctx.rest(`/runs/${encodeURIComponent(runId)}`),
     enabled: Boolean(runId),
-    refetchInterval: 4000,
+    refetchInterval: 30_000,
     retry: 1
   })
 }
@@ -397,20 +431,20 @@ function useRoles(ctx) {
   return useQuery({
     queryKey: [ID, 'roles'],
     queryFn: () => ctx.rest('/roles'),
-    staleTime: 15_000,
+    staleTime: 60_000,
     retry: 1
   })
 }
 
-function useLiveSubagents(runtimeSid) {
+function useLiveSubagents(runtimeSid, enabled) {
   return useQuery({
     queryKey: [ID, 'live-subagents', runtimeSid],
     queryFn: async () => {
       if (!runtimeSid) return { subagents: [] }
       return host.request('subagent.list', { session_id: runtimeSid }).catch(() => ({ subagents: [] }))
     },
-    enabled: Boolean(runtimeSid),
-    refetchInterval: 3000,
+    enabled: Boolean(runtimeSid && enabled),
+    refetchInterval: 10_000,
     retry: 0
   })
 }
@@ -434,7 +468,7 @@ function PlanApprovalCard({ ctx, attrs }) {
       host.notify({ kind: 'info', message: 'Dev Swarm 方案已批准，正在推进任务。' })
     },
     onError: err => {
-      host.notifyError?.({ message: String(err && err.message ? err.message : err) })
+      host.notify({ kind: 'error', message: String(err && err.message ? err.message : err) })
     }
   })
 
@@ -500,7 +534,7 @@ function PlanApprovalCard({ ctx, attrs }) {
   })
 }
 
-function CardTile({ card, liveInfo, isStalled, selected, onSelect }) {
+function CardTile({ card, liveInfo, isStalled, selected, multiChecked, onSelect, onToggleCheck }) {
   const roleInfo = ROLE_META[card.role] || {
     badge: '?',
     label: card.role,
@@ -515,21 +549,52 @@ function CardTile({ card, liveInfo, isStalled, selected, onSelect }) {
   const preview = plainPreview(card.blocked_reason || card.last_rejection_reason || card.summary || card.goal)
   const shortId = String(card.id || '').slice(-6)
 
-  return jsxs('button', {
-    type: 'button',
-    onClick: () => {
+  return jsxs('div', {
+    role: 'button',
+    tabIndex: 0,
+    onClick: e => {
       haptic('tap')
+      if (e.ctrlKey || e.metaKey) {
+        onToggleCheck(card.id)
+        return
+      }
       onSelect(card)
+    },
+    onKeyDown: e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault()
+        onSelect(card)
+      }
     },
     style: { borderLeftColor: leftTone },
     className: [
-      'group relative flex w-full shrink-0 flex-col gap-2 overflow-hidden rounded-md border border-(--ui-stroke-tertiary,var(--border)) border-l-2 bg-(--ui-bg-elevated,var(--card)) p-2.5 text-left transition-colors hover:bg-primary/[0.06]',
-      selected ? 'border-primary bg-primary/[0.05] ring-1 ring-primary/30' : ''
+      'group relative flex w-full shrink-0 cursor-pointer flex-col gap-2 overflow-hidden rounded-md border border-(--ui-stroke-tertiary,var(--border)) border-l-2 bg-(--ui-bg-elevated,var(--card)) p-2.5 text-left transition-colors hover:bg-primary/[0.06]',
+      selected || multiChecked ? 'border-primary bg-primary/[0.05] ring-1 ring-primary/30' : ''
     ].join(' '),
     children: [
-      jsx('div', {
-        className: 'line-clamp-2 w-full min-w-0 break-words text-[0.8125rem] font-medium leading-snug text-foreground',
-        children: card.title
+      jsxs('div', {
+        className: 'flex w-full min-w-0 items-start gap-1.5',
+        children: [
+          jsx('div', {
+            className: 'line-clamp-2 min-w-0 flex-1 break-words text-[0.8125rem] font-medium leading-snug text-foreground',
+            children: card.title
+          }),
+          jsx('button', {
+            type: 'button',
+            title: multiChecked ? '取消勾选' : '勾选卡片（支持批量删除）',
+            onClick: e => {
+              e.stopPropagation()
+              onToggleCheck(card.id)
+            },
+            className: [
+              'mt-0.5 grid size-4 shrink-0 place-items-center rounded border text-[0.6rem] transition-opacity',
+              multiChecked
+                ? 'border-primary bg-primary text-primary-foreground opacity-100'
+                : 'border-border bg-background/80 text-muted-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+            ].join(' '),
+            children: multiChecked ? '✓' : ''
+          })
+        ]
       }),
       preview &&
         jsx('div', {
@@ -581,7 +646,7 @@ function CardTile({ card, liveInfo, isStalled, selected, onSelect }) {
   })
 }
 
-function RunSwitcher({ runs, activeRun, totalCards, onPickRun, onNewRun, onDeleteRun }) {
+function RunSwitcher({ runs, activeRun, totalCards, onPickRun, onNewRun, onManageRuns }) {
   if (runs.length === 0) return null
   const label = activeRun ? activeRun.title : '选择项目'
 
@@ -633,16 +698,14 @@ function RunSwitcher({ runs, activeRun, totalCards, onPickRun, onNewRun, onDelet
               '新建并行项目…'
             ]
           }),
-          activeRun &&
-            jsxs(DropdownMenuItem, {
-              variant: 'destructive',
-              className: 'flex items-center gap-1.5 text-xs font-medium text-destructive',
-              onSelect: () => onDeleteRun(activeRun),
-              children: [
-                jsx(Codicon, { name: 'trash', size: '0.8rem' }),
-                '删除当前项目…'
-              ]
-            })
+          jsxs(DropdownMenuItem, {
+            className: 'flex items-center gap-1.5 text-xs text-muted-foreground',
+            onSelect: onManageRuns,
+            children: [
+              jsx(Codicon, { name: 'trash', size: '0.8rem' }),
+              '管理 / 批量删除项目…'
+            ]
+          })
         ]
       })
     ]
@@ -685,6 +748,130 @@ function RoleFilterMenu({ value, onChange }) {
         ]
       })
     ]
+  })
+}
+
+function ManageRunsDialog({ ctx, open, onClose, runs, initialSelectedIds, onDeleted }) {
+  const qc = useQueryClient()
+  const [selectedIds, setSelectedIds] = useState(new Set())
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (open) {
+      setSelectedIds(new Set(initialSelectedIds || []))
+      setError('')
+    }
+  }, [open, initialSelectedIds])
+
+  const delMut = useMutation({
+    mutationFn: ids => deleteRunsRequest(ctx, ids),
+    onSuccess: (res, ids) => {
+      haptic('tap')
+      qc.invalidateQueries({ queryKey: [ID] })
+      onDeleted?.(res?.deleted?.length ? res.deleted : ids)
+      onClose()
+      host.notify({ kind: 'info', message: `已删除 ${ids.length} 个项目` })
+    },
+    onError: err => {
+      const msg = String(err?.message || err || '删除失败（若刚更新过插件请先重启 Hermes Desktop）')
+      setError(msg)
+      host.notify({ kind: 'error', message: msg })
+    }
+  })
+
+  const toggle = id => {
+    setSelectedIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const allSelected = runs.length > 0 && selectedIds.size === runs.length
+
+  return jsx(Dialog, {
+    open,
+    onOpenChange: v => {
+      if (!v && !delMut.isPending) onClose()
+    },
+    children: jsxs(DialogContent, {
+      className: 'w-[min(34rem,94vw)] max-w-none',
+      children: [
+        jsx(DialogHeader, {
+          children: jsx(DialogTitle, { children: '管理 / 批量删除 Swarm 项目' })
+        }),
+        jsxs('div', {
+          className: 'flex flex-col gap-2 text-xs',
+          children: [
+            jsxs('div', {
+              className: 'flex items-center justify-between text-muted-foreground',
+              children: [
+                jsx('span', { children: `勾选要删除的 Swarm 项目（共 ${runs.length} 个）` }),
+                runs.length > 0 &&
+                  jsx(Button, {
+                    size: 'xs',
+                    variant: 'ghost',
+                    onClick: () => setSelectedIds(allSelected ? new Set() : new Set(runs.map(r => r.id))),
+                    children: allSelected ? '取消全选' : '全选'
+                  })
+              ]
+            }),
+            jsx(ScrollArea, {
+              className: 'max-h-72 rounded-md border border-border',
+              children: jsxs('div', {
+                className: 'flex flex-col divide-y divide-border/60',
+                children: runs.length === 0
+                  ? [jsx('div', { className: 'py-6 text-center text-muted-foreground', children: '暂无项目' }, 'none')]
+                  : runs.map(r => {
+                      const checked = selectedIds.has(r.id)
+                      const cnt = r.card_counts || { total: 0, active: 0, done: 0, blocked: 0 }
+                      const tone = cnt.blocked > 0 ? 'bad' : cnt.active > 0 || r.phase === 'running' ? 'good' : 'muted'
+                      return jsxs(
+                        'label',
+                        {
+                          className: `flex cursor-pointer items-center gap-2.5 px-3 py-2 transition-colors hover:bg-muted/50 ${checked ? 'bg-destructive/5' : ''}`,
+                          children: [
+                            jsx(Checkbox, {
+                              checked,
+                              onCheckedChange: () => toggle(r.id)
+                            }),
+                            jsx(StatusDot, { tone }),
+                            jsx('span', { className: 'min-w-0 flex-1 truncate font-medium text-foreground', children: r.title }),
+                            jsx(Badge, { variant: 'muted', children: MODE_SHORT_LABELS[r.mode] || '协作' }),
+                            jsx('span', { className: 'shrink-0 tabular-nums text-muted-foreground', children: `${cnt.done}/${cnt.total}` })
+                          ]
+                        },
+                        r.id
+                      )
+                    })
+              })
+            }),
+            jsx('div', {
+              className: 'text-[0.6875rem] text-muted-foreground',
+              children: '说明：仅清理 Swarm 任务板记录（卡片、协作流与合并队列），不会删除你的代码仓库或主会话历史。'
+            }),
+            error &&
+              jsx('div', {
+                className: 'rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-destructive',
+                children: error
+              })
+          ]
+        }),
+        jsxs(DialogFooter, {
+          children: [
+            jsx(Button, { variant: 'ghost', size: 'sm', disabled: delMut.isPending, onClick: onClose, children: '取消' }),
+            jsx(Button, {
+              variant: 'destructive',
+              size: 'sm',
+              disabled: selectedIds.size === 0 || delMut.isPending,
+              onClick: () => delMut.mutate(Array.from(selectedIds)),
+              children: delMut.isPending ? '删除中…' : `删除所选 (${selectedIds.size})`
+            })
+          ]
+        })
+      ]
+    })
   })
 }
 
@@ -1027,7 +1214,7 @@ function CardDetailDrawer({ ctx, runId, card, liveInfo, runtimeSid, onClose }) {
       return host.request('subagent.tail', { session_id: runtimeSid, subagent_id: activeSubId }).catch(() => ({ available: false, text: '' }))
     },
     enabled: Boolean(runtimeSid && activeSubId),
-    refetchInterval: liveInfo ? 2500 : false,
+    refetchInterval: liveInfo ? 5000 : false,
     retry: 0
   })
 
@@ -1042,20 +1229,19 @@ function CardDetailDrawer({ ctx, runId, card, liveInfo, runtimeSid, onClose }) {
       haptic('success')
       qc.invalidateQueries({ queryKey: [ID] })
       host.notify({ kind: 'info', message: '已提交回复并重新排队该卡片。' })
-    }
+    },
+    onError: err => host.notify({ kind: 'error', message: String(err?.message || err) })
   })
 
   const deleteMut = useMutation({
-    mutationFn: () =>
-      ctx.rest(`/runs/${encodeURIComponent(runId)}/cards/${encodeURIComponent(card.id)}`, {
-        method: 'DELETE'
-      }),
+    mutationFn: () => deleteCardRequest(ctx, runId, card.id),
     onSuccess: () => {
       haptic('tap')
       qc.invalidateQueries({ queryKey: [ID] })
       onClose()
       host.notify({ kind: 'info', message: '已删除任务卡。' })
-    }
+    },
+    onError: err => host.notify({ kind: 'error', message: String(err?.message || err) })
   })
 
   const steerMut = useMutation({
@@ -1109,7 +1295,7 @@ function CardDetailDrawer({ ctx, runId, card, liveInfo, runtimeSid, onClose }) {
                 className: 'text-destructive hover:text-destructive',
                 disabled: deleteMut.isPending,
                 onClick: () => deleteMut.mutate(),
-                children: '删除'
+                children: deleteMut.isPending ? '删除中…' : '删除'
               }),
               jsx(Button, { size: 'xs', variant: 'ghost', onClick: onClose, children: '关闭' })
             ]
@@ -1248,54 +1434,86 @@ function CardDetailDrawer({ ctx, runId, card, liveInfo, runtimeSid, onClose }) {
   })
 }
 
-function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExternal, onCollapse }) {
+function TeamTriageColumn({
+  ctx,
+  activeRun,
+  boardMessages,
+  cards,
+  onSelectCardId,
+  onRunCreated,
+  onOpenExternal,
+  onOpenLogs,
+  onToolLogsChange
+}) {
   const qc = useQueryClient()
   const [draft, setDraft] = useState('')
-  const [draftMode, setDraftMode] = useState('audit')
-  const [detachedNewChat, setDetachedNewChat] = useState(false)
+  const [draftMode, setDraftMode] = useState('collab')
+  const [feedFilter, setFeedFilter] = useState('all') // 'all' | 'team' | 'chat'
+  const [pendingImages, setPendingImages] = useState([])
   const [chatSid, setChatSid] = useState({ runtimeSid: '', storedSid: '', boundRunId: '' })
-  const [messages, setMessages] = useState([])
+  const [chatMessages, setChatMessages] = useState([])
   const [streamingText, setStreamingText] = useState('')
   const [isStreaming, setIsStreaming] = useState(false)
-  const [activeTool, setActiveTool] = useState(null)
   const [resuming, setResuming] = useState(false)
   const [sending, setSending] = useState(false)
   const [chatError, setChatError] = useState('')
+  const [toolCount, setToolCount] = useState(0)
 
   const chatSidRef = useRef(chatSid)
   chatSidRef.current = chatSid
   const streamingRef = useRef('')
-  streamingRef.current = streamingText
+  const flushTimerRef = useRef(null)
   const loadedStoredRef = useRef('')
+  const fileInputRef = useRef(null)
   const bottomRef = useRef(null)
 
-  const syncFromStoredSession = useCallback(storedKey => {
-    if (!storedKey) return Promise.resolve()
-    return host
-      .request('session.resume', { session_id: storedKey })
-      .then(res => {
-        if (chatSidRef.current.storedSid && chatSidRef.current.storedSid !== storedKey) return
-        const state = normalizeResumeState(res)
-        setMessages(state.messages)
-        if (state.inflightAssistant && !streamingRef.current) {
-          streamingRef.current = state.inflightAssistant
-          setStreamingText(state.inflightAssistant)
-        }
-        setIsStreaming(state.running)
-      })
-      .catch(() => {})
-  }, [])
+  const cardById = useMemo(() => {
+    const m = {}
+    for (const c of cards) m[c.id] = c
+    return m
+  }, [cards])
+
+  const appendToolEntries = useCallback(
+    entries => {
+      if (!entries || entries.length === 0) return
+      setToolCount(prev => prev + entries.length)
+      onToolLogsChange?.(prev => [...prev, ...entries].slice(-200))
+    },
+    [onToolLogsChange]
+  )
+
+  const syncFromStoredSession = useCallback(
+    storedKey => {
+      if (!storedKey) return Promise.resolve()
+      return host
+        .request('session.resume', { session_id: storedKey })
+        .then(res => {
+          if (chatSidRef.current.storedSid && chatSidRef.current.storedSid !== storedKey) return
+          const state = normalizeResumeState(res)
+          setChatMessages(state.chatMessages)
+          onToolLogsChange?.(state.tools)
+          setToolCount(state.tools.length)
+          if (state.inflightAssistant && !streamingRef.current) {
+            streamingRef.current = state.inflightAssistant
+            setStreamingText(state.inflightAssistant)
+          }
+          setIsStreaming(state.running)
+        })
+        .catch(() => {})
+    },
+    [onToolLogsChange]
+  )
 
   useEffect(() => {
-    if (detachedNewChat) return
     if (!activeRun) {
       loadedStoredRef.current = ''
       setChatSid({ runtimeSid: '', storedSid: '', boundRunId: '' })
-      setMessages([])
-      setStreamingText('')
+      setChatMessages([])
+      onToolLogsChange?.([])
+      setToolCount(0)
       streamingRef.current = ''
+      setStreamingText('')
       setIsStreaming(false)
-      setActiveTool(null)
       return
     }
 
@@ -1303,11 +1521,12 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
     if (!storedKey) {
       loadedStoredRef.current = ''
       setChatSid({ runtimeSid: '', storedSid: '', boundRunId: activeRun.id })
-      setMessages([])
-      setStreamingText('')
+      setChatMessages([])
+      onToolLogsChange?.([])
+      setToolCount(0)
       streamingRef.current = ''
+      setStreamingText('')
       setIsStreaming(false)
-      setActiveTool(null)
       return
     }
 
@@ -1326,14 +1545,16 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
         const rtSid = String(res?.session_id || '')
         const state = normalizeResumeState(res)
         setChatSid({ runtimeSid: rtSid, storedSid: storedKey, boundRunId: activeRun.id })
-        setMessages(state.messages)
+        setChatMessages(state.chatMessages)
+        onToolLogsChange?.(state.tools)
+        setToolCount(state.tools.length)
         streamingRef.current = state.inflightAssistant
         setStreamingText(state.inflightAssistant)
         setIsStreaming(state.running)
       })
       .catch(err => {
         if (cancelled) return
-        setChatError(`恢复主控会话失败：${err?.message || err}`)
+        setChatError(`恢复记录失败：${err?.message || err}`)
       })
       .finally(() => {
         if (!cancelled) setResuming(false)
@@ -1342,67 +1563,62 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
     return () => {
       cancelled = true
     }
-  }, [activeRun?.id, activeRun?.controller_session_key, detachedNewChat])
+  }, [activeRun?.id, activeRun?.controller_session_key, onToolLogsChange])
 
-  // Periodic background sync while Architect turn is in flight (helps recover resumed mid-turn output).
-  useEffect(() => {
-    const storedKey = chatSid.storedSid
-    if (!isStreaming || !storedKey) return
-    const timer = setInterval(() => {
-      void syncFromStoredSession(storedKey)
-    }, 3000)
-    return () => clearInterval(timer)
-  }, [isStreaming, chatSid.storedSid, syncFromStoredSession])
-
+  // Real-time event listener with 150ms delta throttle; ZERO tool rows leak into Triage column.
   useEffect(() => {
     const matchSid = ev => {
       const target = chatSidRef.current.runtimeSid
       return Boolean(target && ev && ev.session_id === target)
     }
 
+    const flushDelta = () => {
+      if (flushTimerRef.current) {
+        clearTimeout(flushTimerRef.current)
+        flushTimerRef.current = null
+      }
+      setStreamingText(streamingRef.current)
+    }
+
     const offs = [
       ctx.onEvent('message.start', ev => {
         if (!matchSid(ev)) return
         setIsStreaming(true)
-        setActiveTool(null)
         setChatError('')
         streamingRef.current = ''
-        setStreamingText('')
+        flushDelta()
       }),
       ctx.onEvent('message.delta', ev => {
         if (!matchSid(ev)) return
         const chunk = typeof ev.payload?.text === 'string' ? ev.payload.text : ''
         if (!chunk) return
         setIsStreaming(true)
-        const next = streamingRef.current + chunk
-        streamingRef.current = next
-        setStreamingText(next)
+        streamingRef.current += chunk
+        if (!flushTimerRef.current) {
+          flushTimerRef.current = setTimeout(() => {
+            flushTimerRef.current = null
+            setStreamingText(streamingRef.current)
+          }, 150)
+        }
       }),
       ctx.onEvent('message.interim', ev => {
         if (!matchSid(ev)) return
         const txt = String(ev.payload?.text || '').trim()
         streamingRef.current = ''
-        setStreamingText('')
+        flushDelta()
         if (txt) {
-          setMessages(prev => {
+          setChatMessages(prev => {
             const last = prev[prev.length - 1]
             if (last && last.role === 'assistant' && last.text === txt) return prev
-            return [...prev, { id: `int-${Date.now()}-${Math.random()}`, role: 'assistant', text: txt }]
+            return [...prev, { id: `int-${Date.now()}-${Math.random()}`, role: 'assistant', text: txt, ts: Date.now() / 1000 }]
           })
         }
-      }),
-      ctx.onEvent('tool.start', ev => {
-        if (!matchSid(ev)) return
-        const name = String(ev.payload?.name || 'tool')
-        const preview = String(ev.payload?.preview || '')
-        setActiveTool({ name, preview })
       }),
       ctx.onEvent('tool.complete', ev => {
         if (!matchSid(ev)) return
         const name = String(ev.payload?.name || 'tool')
-        const preview = String(ev.payload?.preview || ev.payload?.context || '')
-        setActiveTool(null)
-        setMessages(prev => [...prev, { id: `tc-${Date.now()}-${Math.random()}`, role: 'tool', name, context: preview }])
+        const context = String(ev.payload?.preview || ev.payload?.context || '')
+        appendToolEntries([{ id: `tl-${Date.now()}-${Math.random()}`, name, context, ts: Date.now() / 1000 }])
         if (name.startsWith('devswarm_')) {
           qc.invalidateQueries({ queryKey: [ID] })
         }
@@ -1411,14 +1627,13 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
         if (!matchSid(ev)) return
         const finalText = String(ev.payload?.text || ev.payload?.rendered || streamingRef.current || '').trim()
         streamingRef.current = ''
-        setStreamingText('')
-        setActiveTool(null)
+        flushDelta()
         setIsStreaming(false)
         if (finalText) {
-          setMessages(prev => {
+          setChatMessages(prev => {
             const last = prev[prev.length - 1]
             if (last && last.role === 'assistant' && last.text === finalText) return prev
-            return [...prev, { id: `done-${Date.now()}-${Math.random()}`, role: 'assistant', text: finalText }]
+            return [...prev, { id: `done-${Date.now()}-${Math.random()}`, role: 'assistant', text: finalText, ts: Date.now() / 1000 }]
           })
         } else if (chatSidRef.current.storedSid) {
           void syncFromStoredSession(chatSidRef.current.storedSid)
@@ -1427,28 +1642,66 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
       }),
       ctx.onEvent('error', ev => {
         if (!matchSid(ev)) return
+        streamingRef.current = ''
+        flushDelta()
         setIsStreaming(false)
-        setActiveTool(null)
         setChatError(String(ev.payload?.message || ev.payload?.error || '架构师回复中断'))
       })
     ]
 
     return () => {
+      if (flushTimerRef.current) clearTimeout(flushTimerRef.current)
       for (const off of offs) {
         if (typeof off === 'function') off()
       }
     }
-  }, [ctx, qc, syncFromStoredSession])
+  }, [ctx, qc, appendToolEntries, syncFromStoredSession])
+
+  // Merge conversation turns + live team handoff/review comments chronologically.
+  const triageTimeline = useMemo(() => {
+    const items = []
+    if (feedFilter !== 'team') {
+      for (const m of chatMessages) {
+        items.push({
+          type: 'chat',
+          key: m.id,
+          ts: Number(m.ts || 0),
+          seq: 0,
+          message: m
+        })
+      }
+    }
+    if (feedFilter !== 'chat') {
+      for (const bm of boardMessages || []) {
+        if (!bm || bm.kind === 'system') continue
+        if (bm.author === 'human' && String(bm.body || '').startsWith('Created swarm run')) continue
+        items.push({
+          type: 'team',
+          key: `bm-${bm.seq}`,
+          ts: Number(bm.created_at || 0),
+          seq: Number(bm.seq || 0),
+          comment: bm
+        })
+      }
+    }
+    items.sort((a, b) => (a.ts - b.ts) || (a.seq - b.seq))
+    return items
+  }, [chatMessages, boardMessages, feedFilter])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
-  }, [messages.length, streamingText, activeTool])
+  }, [triageTimeline.length, streamingText])
 
-  const groupedItems = useMemo(() => groupChatItems(messages), [messages])
+  const addImages = useCallback(fileList => {
+    readImageFiles(fileList, img => {
+      setPendingImages(prev => [...prev.slice(-4), img])
+    })
+  }, [])
 
   const handleSend = useCallback(async () => {
     const raw = draft.trim()
-    if (!raw || sending) return
+    const imgs = [...pendingImages]
+    if ((!raw && imgs.length === 0) || sending) return
     setSending(true)
     setChatError('')
     haptic('tap')
@@ -1456,20 +1709,33 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
     try {
       let rtSid = chatSidRef.current.runtimeSid
       let storedSid = chatSidRef.current.storedSid
-      const needNewRun = detachedNewChat || !activeRun
-      const parsed = parseSwarmInput(raw, draftMode)
+      const needNewRun = !activeRun
+      const parsed = parseSwarmInput(raw || '请结合我发送的截图分析当前问题并拆解给团队处理', draftMode)
 
       if (!rtSid) {
         const createdSession = await host.request('session.create', {
-          title: (parsed.goal || raw).slice(0, 48)
+          title: (parsed.goal || raw || 'Swarm 图片讨论').slice(0, 48)
         })
         rtSid = String(createdSession?.session_id || '')
         storedSid = String(createdSession?.stored_session_id || '')
-        if (!rtSid) throw new Error('未能创建主控会话（session_id 为空）')
+        if (!rtSid) throw new Error('未能创建架构师会话')
         loadedStoredRef.current = storedSid
       }
 
-      let promptText = raw
+      if (imgs.length > 0) {
+        for (const img of imgs) {
+          const attached = await host.request('image.attach_bytes', {
+            session_id: rtSid,
+            content_base64: img.dataUrl,
+            filename: img.name
+          })
+          if (attached && attached.attached === false) {
+            throw new Error(attached.message || `图片上传失败：${img.name}`)
+          }
+        }
+      }
+
+      let promptText = raw || '请结合我发送的截图进行分析并安排团队处理'
       if (needNewRun) {
         const runRes = await ctx.rest('/runs', {
           method: 'POST',
@@ -1481,8 +1747,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
           }
         })
         const createdRun = runRes && runRes.run
-        if (!createdRun || !createdRun.id) throw new Error('创建 Swarm 任务失败')
-        setDetachedNewChat(false)
+        if (!createdRun || !createdRun.id) throw new Error('创建 Swarm 项目失败')
         setChatSid({ runtimeSid: rtSid, storedSid, boundRunId: createdRun.id })
         qc.invalidateQueries({ queryKey: [ID] })
         onRunCreated?.(createdRun.id)
@@ -1496,13 +1761,23 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
           setChatSid({ runtimeSid: rtSid, storedSid, boundRunId: activeRun.id })
           qc.invalidateQueries({ queryKey: [ID] })
         }
-        if (cardCount === 0 && messages.length === 0) {
-          promptText = buildArchitectEnvelope(activeRun, storedSid, raw)
+        if (cards.length === 0 && chatMessages.length === 0) {
+          promptText = buildArchitectEnvelope(activeRun, storedSid, promptText)
         }
       }
 
       setDraft('')
-      setMessages(prev => [...prev, { id: `u-${Date.now()}`, role: 'user', text: stripSwarmEnvelope(raw) }])
+      setPendingImages([])
+      setChatMessages(prev => [
+        ...prev,
+        {
+          id: `u-${Date.now()}`,
+          role: 'user',
+          text: stripSwarmEnvelope(raw || `[发送了 ${imgs.length} 张截图]`),
+          images: imgs.map(i => i.dataUrl),
+          ts: Date.now() / 1000
+        }
+      ])
       setIsStreaming(true)
       streamingRef.current = ''
       setStreamingText('')
@@ -1514,136 +1789,250 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
     } finally {
       setSending(false)
     }
-  }, [draft, sending, detachedNewChat, activeRun, draftMode, cardCount, messages.length, ctx, qc, onRunCreated])
+  }, [draft, pendingImages, sending, activeRun, draftMode, cards.length, chatMessages.length, ctx, qc, onRunCreated])
 
-  const effectiveStoredSid = chatSid.storedSid || (activeRun && !detachedNewChat ? activeRun.controller_session_key : '')
-  const showModePicker = detachedNewChat || !activeRun
+  const effectiveStoredSid = chatSid.storedSid || (activeRun ? activeRun.controller_session_key : '')
 
   return jsxs('div', {
-    className: 'flex h-full min-h-0 w-96 max-w-[42%] min-w-72 shrink-0 flex-col overflow-hidden border-r border-border bg-card',
+    onDragOver: e => {
+      if (e.dataTransfer?.types?.includes('Files')) e.preventDefault()
+    },
+    onDrop: e => {
+      const files = e.dataTransfer?.files
+      if (files && files.length > 0) {
+        e.preventDefault()
+        addImages(files)
+      }
+    },
+    className: 'flex h-full w-88 shrink-0 flex-col rounded-lg bg-[color-mix(in_srgb,var(--ui-bg-quinary,var(--muted))_55%,transparent)] p-2',
     children: [
-      jsxs('div', {
-        className: 'flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2',
+      jsxs('header', {
+        className: 'mb-1.5 flex h-5 shrink-0 items-center gap-1.5 px-1',
         children: [
+          jsx('span', { className: 'size-1.5 shrink-0 rounded-full', style: { backgroundColor: '#6366f1' } }),
+          jsx('span', { className: 'truncate text-[0.6875rem] font-medium text-(--ui-text-tertiary,var(--muted-foreground))', children: '团队分诊 · 交流' }),
+          isStreaming && jsx(GlyphSpinner, { ariaLabel: '协作中', className: 'text-xs text-primary' }),
           jsxs('div', {
-            className: 'flex min-w-0 items-center gap-1.5',
+            className: 'ml-auto flex shrink-0 items-center gap-0.5',
             children: [
-              jsx('span', {
-                className: 'inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-indigo-500/15 text-[0.6875rem] font-semibold text-indigo-600 dark:text-indigo-300',
-                children: 'A'
+              jsx(Button, {
+                size: 'xs',
+                variant: 'ghost',
+                className: 'h-5 px-1.5 text-[0.625rem] text-muted-foreground',
+                onClick: onOpenLogs,
+                children: `日志 (${toolCount})`
               }),
-              jsx('span', { className: 'truncate text-xs font-semibold text-foreground', children: '架构师对话' }),
-              isStreaming && jsx(GlyphSpinner, { ariaLabel: '思考中', className: 'text-xs text-primary' })
-            ]
-          }),
-          jsxs('div', {
-            className: 'flex shrink-0 items-center gap-1',
-            children: [
               effectiveStoredSid &&
                 jsx(Button, {
                   size: 'icon-xs',
                   variant: 'ghost',
-                  title: '同步历史记录',
+                  className: 'size-5',
+                  title: '同步会话记录',
                   onClick: () => void syncFromStoredSession(effectiveStoredSid),
-                  children: jsx(Codicon, { name: 'refresh', size: '0.75rem' })
+                  children: jsx(Codicon, { name: 'refresh', size: '0.7rem' })
                 }),
               effectiveStoredSid &&
                 jsx(Button, {
-                  size: 'xs',
+                  size: 'icon-xs',
                   variant: 'ghost',
+                  className: 'size-5',
+                  title: '全屏会话打开',
                   onClick: () => onOpenExternal(effectiveStoredSid),
-                  children: '全屏会话'
-                }),
-              jsx(Button, {
-                size: 'xs',
-                variant: 'ghost',
-                onClick: onCollapse,
-                children: '收起'
-              })
+                  children: jsx(Codicon, { name: 'link-external', size: '0.7rem' })
+                })
             ]
           })
         ]
       }),
       jsxs('div', {
-        className: 'min-h-0 flex-1 overflow-y-auto px-3 py-3',
+        className: 'mb-1.5 flex shrink-0 items-center gap-1 px-0.5',
+        children: [
+          ['all', '全部交流'],
+          ['team', '成员交接'],
+          ['chat', '仅对话']
+        ].map(([fid, flabel]) =>
+          jsx(
+            Button,
+            {
+              size: 'xs',
+              variant: feedFilter === fid ? 'secondary' : 'ghost',
+              className: 'h-5 px-2 text-[0.625rem]',
+              onClick: () => setFeedFilter(fid),
+              children: flabel
+            },
+            fid
+          )
+        )
+      }),
+      jsxs('div', {
+        className: 'flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-0.5',
         children: [
           resuming &&
             jsxs('div', {
-              className: 'flex items-center gap-2 py-4 text-xs text-muted-foreground',
-              children: [jsx(GlyphSpinner, {}), '正在同步主控会话历史…']
+              className: 'flex items-center gap-2 px-1 py-2 text-xs text-muted-foreground',
+              children: [jsx(GlyphSpinner, {}), '正在恢复记录…']
             }),
           !resuming &&
-            groupedItems.length === 0 &&
+            triageTimeline.length === 0 &&
             !streamingText &&
             jsxs('div', {
-              className: 'flex flex-col gap-2 rounded-lg border border-dashed border-border bg-muted/30 p-3 text-xs text-muted-foreground',
+              className: 'rounded-md border border-dashed border-(--ui-stroke-tertiary,var(--border)) bg-(--ui-bg-elevated,var(--card))/60 p-3 text-[0.6875rem] leading-relaxed text-muted-foreground',
               children: [
-                jsx('div', { className: 'font-medium text-foreground', children: showModePicker ? '直接向架构师下达需求' : '继续与架构师协作对齐' }),
+                jsx('div', { className: 'mb-1 font-medium text-foreground', children: '真实团队协作分诊泳道' }),
                 jsx('div', {
-                  className: 'leading-relaxed',
-                  children: showModePicker
-                    ? '选择工作模式并输入目标。架构师会自动创建侦察/分工卡派给子智能体，不会自己代工，并在右侧看板实时呈现。'
-                    : `当前绑定任务「${activeRun?.title || ''}」。发送确认意见、补充约束或调整分工。`
+                  children: activeRun
+                    ? '你可以随时在此发送指令或粘贴/拖拽截图给架构师；所有成员的认领、汇报、审查打回与交接评论都会同步呈现在这里（底层工具调用已收纳进右上角「日志」）。'
+                    : '直接在这里输入需求或粘贴截图（也可以点右上角「+ 新建项目」），架构师会自动拆解卡片并调度团队成员协作。'
                 })
               ]
             }),
-          jsxs('div', {
-            className: 'flex flex-col gap-2.5',
-            children: groupedItems.map(item => {
-              if (item.type === 'tool_group') {
-                return jsx(ToolGroupRow, { group: item }, item.id)
-              }
-              const msg = item.message
-              if (msg.role === 'user') {
-                return jsx(
-                  'div',
-                  {
-                    className: 'ml-8 self-end rounded-lg bg-primary/12 px-3 py-2 text-xs leading-relaxed text-foreground whitespace-pre-wrap break-words',
-                    children: msg.text
-                  },
-                  item.id
-                )
-              }
-              return jsx(
+          triageTimeline.map(entry => {
+            if (entry.type === 'team') {
+              const cm = entry.comment
+              const rm = ROLE_META[cm.author] || { badge: '?', label: cm.author, chipClass: 'bg-primary/10 text-primary' }
+              const cardObj = cm.card_id ? cardById[cm.card_id] : null
+              const kindTxt = KIND_LABELS[cm.kind] || cm.kind
+              return jsxs(
                 'div',
                 {
-                  className: 'min-w-0 rounded-lg border border-border/70 bg-background/70 px-3 py-2 text-xs text-foreground',
-                  children: jsx(MarkdownBox, { text: msg.text })
+                  className: 'flex flex-col gap-1.5 rounded-md border border-(--ui-stroke-tertiary,var(--border)) bg-(--ui-bg-elevated,var(--card)) p-2.5 text-xs',
+                  children: [
+                    jsxs('div', {
+                      className: 'flex items-center justify-between gap-1.5',
+                      children: [
+                        jsxs('div', {
+                          className: 'flex min-w-0 items-center gap-1.5',
+                          children: [
+                            jsx('span', {
+                              className: `inline-flex size-4.5 shrink-0 items-center justify-center rounded-full text-[0.625rem] font-semibold ${rm.chipClass}`,
+                              children: rm.badge
+                            }),
+                            jsx('span', { className: 'truncate font-medium text-foreground', children: rm.label }),
+                            jsx(Badge, {
+                              variant: cm.kind === 'blocker' ? 'destructive' : cm.kind === 'verdict' ? 'warn' : 'muted',
+                              children: kindTxt
+                            })
+                          ]
+                        }),
+                        jsxs('div', {
+                          className: 'flex shrink-0 items-center gap-1.5 text-[0.625rem] text-muted-foreground',
+                          children: [
+                            cardObj &&
+                              jsx('button', {
+                                type: 'button',
+                                onClick: () => onSelectCardId(cardObj.id),
+                                className: 'font-mono text-primary hover:underline',
+                                children: cardObj.id.slice(-6)
+                              }),
+                            jsx('span', { children: formatClock(cm.created_at) })
+                          ]
+                        })
+                      ]
+                    }),
+                    jsx(MarkdownBox, { text: cm.body, className: 'text-[0.75rem] leading-relaxed text-foreground/90' })
+                  ]
                 },
-                item.id
+                entry.key
               )
-            })
+            }
+
+            const msg = entry.message
+            if (msg.role === 'user') {
+              return jsxs(
+                'div',
+                {
+                  className: 'ml-6 self-end rounded-md border border-primary/20 bg-primary/10 px-2.5 py-2 text-xs text-foreground',
+                  children: [
+                    msg.images &&
+                      msg.images.length > 0 &&
+                      jsxs('div', {
+                        className: 'mb-1.5 flex flex-wrap gap-1.5',
+                        children: msg.images.map((src, idx) =>
+                          jsx(
+                            'img',
+                            {
+                              src,
+                              alt: '截图附件',
+                              className: 'h-16 w-16 rounded border border-border object-cover'
+                            },
+                            idx
+                          )
+                        )
+                      }),
+                    jsx('div', { className: 'whitespace-pre-wrap break-words leading-relaxed', children: msg.text })
+                  ]
+                },
+                entry.key
+              )
+            }
+
+            return jsxs(
+              'div',
+              {
+                className: 'flex flex-col gap-1 rounded-md border border-(--ui-stroke-tertiary,var(--border)) bg-(--ui-bg-elevated,var(--card)) p-2.5 text-xs',
+                children: [
+                  jsxs('div', {
+                    className: 'flex items-center justify-between gap-1.5',
+                    children: [
+                      jsxs('div', {
+                        className: 'flex items-center gap-1.5',
+                        children: [
+                          jsx('span', {
+                            className: `inline-flex size-4.5 shrink-0 items-center justify-center rounded-full text-[0.625rem] font-semibold ${ROLE_META.architect.chipClass}`,
+                            children: 'A'
+                          }),
+                          jsx('span', { className: 'font-medium text-foreground', children: '架构师' })
+                        ]
+                      }),
+                      jsx('span', { className: 'text-[0.625rem] text-muted-foreground', children: formatClock(msg.ts) })
+                    ]
+                  }),
+                  jsx(MarkdownBox, { text: msg.text, className: 'text-[0.75rem] leading-relaxed' })
+                ]
+              },
+              entry.key
+            )
           }),
           streamingText &&
-            jsx('div', {
-              className: 'mt-2.5 min-w-0 rounded-lg border border-primary/30 bg-background/80 px-3 py-2 text-xs text-foreground',
-              children: jsx(MarkdownBox, { text: streamingText })
-            }),
-          activeTool &&
             jsxs('div', {
-              className: 'mt-2 flex items-center gap-1.5 rounded border border-border bg-muted/40 px-2.5 py-1.5 text-[0.6875rem] text-muted-foreground',
+              className: 'flex flex-col gap-1 rounded-md border border-primary/30 bg-(--ui-bg-elevated,var(--card)) p-2.5 text-xs',
               children: [
-                jsx(GlyphSpinner, { className: 'text-primary' }),
-                jsx('span', { className: 'font-mono text-foreground', children: activeTool.name }),
-                activeTool.preview && jsx('span', { className: 'truncate', children: activeTool.preview })
+                jsxs('div', {
+                  className: 'flex items-center gap-1.5',
+                  children: [
+                    jsx('span', {
+                      className: `inline-flex size-4.5 shrink-0 items-center justify-center rounded-full text-[0.625rem] font-semibold ${ROLE_META.architect.chipClass}`,
+                      children: 'A'
+                    }),
+                    jsx('span', { className: 'font-medium text-foreground', children: '架构师' }),
+                    jsx(GlyphSpinner, { className: 'text-primary' })
+                  ]
+                }),
+                jsx(MarkdownBox, { text: streamingText, className: 'text-[0.75rem] leading-relaxed' })
               ]
+            }),
+          isStreaming &&
+            !streamingText &&
+            jsxs('div', {
+              className: 'flex items-center gap-1.5 px-1 py-1 text-[0.6875rem] text-muted-foreground',
+              children: [jsx(GlyphSpinner, { className: 'text-primary' }), '架构师与团队成员协作中…']
             }),
           chatError &&
             jsx('div', {
-              className: 'mt-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[0.6875rem] text-destructive',
+              className: 'rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[0.6875rem] text-destructive',
               children: chatError
             }),
           jsx('div', { ref: bottomRef })
         ]
       }),
       jsxs('div', {
-        className: 'flex shrink-0 flex-col gap-2 border-t border-border bg-card p-3',
+        className: 'mt-2 flex shrink-0 flex-col gap-1.5 border-t border-border/60 pt-2',
         children: [
-          showModePicker &&
+          !activeRun &&
             jsxs('div', {
               className: 'flex items-center justify-between gap-2',
               children: [
-                jsx('span', { className: 'text-[0.6875rem] text-muted-foreground', children: '初始模式' }),
+                jsx('span', { className: 'text-[0.625rem] text-muted-foreground', children: '初始模式' }),
                 jsx(SegmentedControl, {
                   sizing: 'content',
                   value: draftMode,
@@ -1656,30 +2045,85 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
                 })
               ]
             }),
+          pendingImages.length > 0 &&
+            jsx('div', {
+              className: 'flex flex-wrap gap-1.5',
+              children: pendingImages.map(img =>
+                jsxs(
+                  'div',
+                  {
+                    className: 'relative rounded border border-border bg-background p-0.5',
+                    children: [
+                      jsx('img', { src: img.dataUrl, alt: img.name, className: 'h-12 w-12 rounded-sm object-cover' }),
+                      jsx('button', {
+                        type: 'button',
+                        title: '移除图片',
+                        onClick: () => setPendingImages(prev => prev.filter(x => x.id !== img.id)),
+                        className: 'absolute -top-1.5 -right-1.5 grid size-4 place-items-center rounded-full bg-destructive text-[0.6rem] text-destructive-foreground shadow-xs',
+                        children: '×'
+                      })
+                    ]
+                  },
+                  img.id
+                )
+              )
+            }),
+          jsx('input', {
+            ref: fileInputRef,
+            type: 'file',
+            accept: 'image/*',
+            multiple: true,
+            className: 'hidden',
+            onChange: e => {
+              if (e.target.files) addImages(e.target.files)
+              e.target.value = ''
+            }
+          }),
           jsx(Textarea, {
             rows: 2,
+            className: 'bg-(--ui-bg-elevated,var(--background)) text-xs',
             value: draft,
             onChange: e => setDraft(e.target.value),
+            onPaste: e => {
+              const items = e.clipboardData?.items
+              if (!items) return
+              const imgFiles = []
+              for (const item of Array.from(items)) {
+                if (item.kind === 'file' && String(item.type || '').startsWith('image/')) {
+                  const f = item.getAsFile()
+                  if (f) imgFiles.push(f)
+                }
+              }
+              if (imgFiles.length > 0) {
+                e.preventDefault()
+                addImages(imgFiles)
+              }
+            },
             onKeyDown: e => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) {
                 e.preventDefault()
                 handleSend()
               }
             },
-            placeholder: showModePicker
-              ? '输入目标与目录（如：先分析 E:\\vscode\\pearl-walle）…'
-              : '回复架构师确认方案、补充需求或调整波次…'
+            placeholder: '发分诊指令、回复澄清或 Ctrl+V 粘贴截图…'
           }),
           jsxs('div', {
             className: 'flex items-center justify-between gap-2',
             children: [
+              jsxs(Button, {
+                type: 'button',
+                size: 'xs',
+                variant: 'ghost',
+                onClick: () => fileInputRef.current?.click(),
+                children: [jsx(Codicon, { name: 'file-media', size: '0.75rem' }), '图片']
+              }),
               jsx('span', {
-                className: 'truncate text-[0.6875rem] text-muted-foreground',
-                children: effectiveStoredSid ? 'Enter 发送 · Shift+Enter 换行' : '发送后自动创建架构师会话'
+                className: 'truncate text-[0.625rem] text-muted-foreground',
+                children: '支持粘贴 / 拖拽截图'
               }),
               jsx(Button, {
                 size: 'xs',
-                disabled: !draft.trim() || sending,
+                disabled: (!draft.trim() && pendingImages.length === 0) || sending,
                 onClick: handleSend,
                 children: sending ? '发送中…' : '发送'
               })
@@ -1702,31 +2146,22 @@ function WarRoom({ ctx }) {
   const [pickedRunId, setPickedRunId] = useState(() => String(ctx.storage?.get?.('pickedRunId', '') || ''))
   const [tab, setTab] = useState('kanban')
   const [selectedCardId, setSelectedCardId] = useState('')
+  const [selectedCardIds, setSelectedCardIds] = useState(() => new Set())
   const [roleFilter, setRoleFilter] = useState('all')
   const [search, setSearch] = useState('')
-  const [chatOpen, setChatOpen] = useState(() => {
-    const saved = ctx.storage?.get?.('chatOpen', null)
-    return typeof saved === 'boolean' ? saved : true
-  })
   const [colOverrides, setColOverrides] = useState({})
   const [newCardOpen, setNewCardOpen] = useState(false)
   const [newRunOpen, setNewRunOpen] = useState(false)
-  const [deleteRunTarget, setDeleteRunTarget] = useState(null)
+  const [manageRunsState, setManageRunsState] = useState({ open: false, initialIds: [] })
+  const [toolLogs, setToolLogs] = useState([])
 
   const selectRun = useCallback(
     v => {
       setPickedRunId(v)
       ctx.storage?.set?.('pickedRunId', v)
       setSelectedCardId('')
+      setSelectedCardIds(new Set())
       setColOverrides({})
-    },
-    [ctx]
-  )
-
-  const toggleChat = useCallback(
-    next => {
-      setChatOpen(next)
-      ctx.storage?.set?.('chatOpen', Boolean(next))
     },
     [ctx]
   )
@@ -1737,7 +2172,20 @@ function WarRoom({ ctx }) {
   }, [pickedRunId, runs])
 
   const detailQuery = useRunDetail(ctx, activeRunId)
-  const liveQuery = useLiveSubagents(runtimeSid)
+  const run = detailQuery.data && detailQuery.data.run
+  const cards = useMemo(() => (detailQuery.data && detailQuery.data.cards) || [], [detailQuery.data])
+  const messages = useMemo(() => (detailQuery.data && detailQuery.data.messages) || [], [detailQuery.data])
+  const merges = useMemo(() => (detailQuery.data && detailQuery.data.merges) || [], [detailQuery.data])
+  const stalledSet = useMemo(
+    () => new Set((detailQuery.data && detailQuery.data.stalled_card_ids) || []),
+    [detailQuery.data]
+  )
+
+  const hasInFlightCards = useMemo(
+    () => cards.some(c => c.status === 'developing' || (c.status === 'review' && Boolean(c.verifier_subagent_id))),
+    [cards]
+  )
+  const liveQuery = useLiveSubagents(runtimeSid, hasInFlightCards)
 
   const liveBySubId = useMemo(() => {
     const map = {}
@@ -1747,15 +2195,6 @@ function WarRoom({ ctx }) {
     }
     return map
   }, [liveQuery.data])
-
-  const run = detailQuery.data && detailQuery.data.run
-  const cards = useMemo(() => (detailQuery.data && detailQuery.data.cards) || [], [detailQuery.data])
-  const messages = useMemo(() => (detailQuery.data && detailQuery.data.messages) || [], [detailQuery.data])
-  const merges = useMemo(() => (detailQuery.data && detailQuery.data.merges) || [], [detailQuery.data])
-  const stalledSet = useMemo(
-    () => new Set((detailQuery.data && detailQuery.data.stalled_card_ids) || []),
-    [detailQuery.data]
-  )
 
   const filteredCards = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -1797,21 +2236,23 @@ function WarRoom({ ctx }) {
       qc.invalidateQueries({ queryKey: [ID] })
     }
   })
-  const deleteRunMut = useMutation({
-    mutationFn: targetId => ctx.rest(`/runs/${encodeURIComponent(targetId)}`, { method: 'DELETE' }),
-    onSuccess: (_data, targetId) => {
-      haptic('tap')
-      if (pickedRunId === targetId) {
-        setPickedRunId('')
-        ctx.storage?.set?.('pickedRunId', '')
+
+  const bulkDeleteCardsMut = useMutation({
+    mutationFn: async ids => {
+      for (const cid of ids) {
+        await deleteCardRequest(ctx, activeRunId, cid)
       }
-      setSelectedCardId('')
-      setDeleteRunTarget(null)
+      return ids
+    },
+    onSuccess: ids => {
+      haptic('tap')
+      setSelectedCardIds(new Set())
+      if (ids.includes(selectedCardId)) setSelectedCardId('')
       qc.invalidateQueries({ queryKey: [ID] })
-      host.notify({ kind: 'info', message: '已删除该项目' })
+      host.notify({ kind: 'info', message: `已删除 ${ids.length} 张卡片` })
     },
     onError: err => {
-      host.notifyError?.({ message: String(err?.message || err || '删除失败') })
+      host.notify({ kind: 'error', message: String(err?.message || err || '批量删除失败') })
     }
   })
 
@@ -1821,6 +2262,15 @@ function WarRoom({ ctx }) {
   const toggleColumn = (colId, isCurrentlyCollapsed) => {
     setColOverrides(prev => ({ ...prev, [colId]: isCurrentlyCollapsed ? 'expanded' : 'collapsed' }))
   }
+
+  const toggleCardCheck = useCallback(cardId => {
+    setSelectedCardIds(prev => {
+      const next = new Set(prev)
+      if (next.has(cardId)) next.delete(cardId)
+      else next.add(cardId)
+      return next
+    })
+  }, [])
 
   return jsxs('div', {
     className: 'relative flex h-full min-h-0 flex-col overflow-hidden bg-(--ui-surface-background,var(--background)) text-foreground',
@@ -1842,7 +2292,7 @@ function WarRoom({ ctx }) {
               totalCards: cards.length,
               onPickRun: selectRun,
               onNewRun: () => setNewRunOpen(true),
-              onDeleteRun: r => setDeleteRunTarget(r)
+              onManageRuns: () => setManageRunsState({ open: true, initialIds: [] })
             })
           }),
           run &&
@@ -1871,7 +2321,7 @@ function WarRoom({ ctx }) {
                   children: [
                     jsx(TabsTrigger, { value: 'kanban', className: 'h-5.5 px-2.5 text-xs', children: '看板' }),
                     jsx(TabsTrigger, { value: 'contract', className: 'h-5.5 px-2.5 text-xs', children: '契约与合并' }),
-                    jsx(TabsTrigger, { value: 'feed', className: 'h-5.5 px-2.5 text-xs', children: `动态 (${messages.length})` }),
+                    jsx(TabsTrigger, { value: 'logs', className: 'h-5.5 px-2.5 text-xs', children: `操作日志 (${toolLogs.length})` }),
                     jsx(TabsTrigger, { value: 'roles', className: 'h-5.5 px-2.5 text-xs', children: '角色' })
                   ]
                 })
@@ -1902,24 +2352,6 @@ function WarRoom({ ctx }) {
                   ? jsx(Button, { size: 'xs', variant: 'secondary', onClick: () => resumeMut.mutate(), children: '继续' })
                   : run.phase === 'running' &&
                     jsx(Button, { size: 'xs', variant: 'ghost', onClick: () => pauseMut.mutate(), children: '暂停' })),
-              run &&
-                jsx(Button, {
-                  size: 'icon-xs',
-                  variant: 'ghost',
-                  title: '删除当前项目',
-                  className: 'text-muted-foreground hover:text-destructive',
-                  onClick: () => setDeleteRunTarget(run),
-                  children: jsx(Codicon, { name: 'trash', size: '0.8rem' })
-                }),
-              jsxs(Button, {
-                size: 'xs',
-                variant: chatOpen ? 'secondary' : 'ghost',
-                onClick: () => toggleChat(!chatOpen),
-                children: [
-                  jsx(Codicon, { name: 'comment-discussion', size: '0.8rem' }),
-                  chatOpen ? '收起对话' : '架构师对话'
-                ]
-              }),
               run &&
                 jsxs(Button, {
                   size: 'xs',
@@ -1961,11 +2393,11 @@ function WarRoom({ ctx }) {
                     }),
                     jsx('button', {
                       type: 'button',
-                      title: `删除项目「${r.title}」`,
+                      title: `选中删除「${r.title}」`,
                       className: 'grid size-4 shrink-0 place-items-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/15 hover:text-destructive group-hover/pill:opacity-100 focus-visible:opacity-100',
                       onClick: e => {
                         e.stopPropagation()
-                        setDeleteRunTarget(r)
+                        setManageRunsState({ open: true, initialIds: [r.id] })
                       },
                       children: jsx(Codicon, { name: 'close', size: '0.65rem' })
                     })
@@ -1978,351 +2410,334 @@ function WarRoom({ ctx }) {
               size: 'xs',
               variant: 'ghost',
               className: 'h-6 shrink-0 px-2 text-[0.6875rem] text-muted-foreground',
-              onClick: () => setNewRunOpen(true),
-              children: [jsx(Codicon, { name: 'add', size: '0.7rem' }), '新并行项目']
+              onClick: () => setManageRunsState({ open: true, initialIds: [] }),
+              children: [jsx(Codicon, { name: 'checklist', size: '0.7rem' }), '管理 / 删项目']
             })
           ]
         }),
       jsxs('div', {
         className: 'flex min-h-0 flex-1 overflow-hidden',
         children: [
-          chatOpen &&
-            jsx(ArchitectChatPane, {
-              ctx,
-              activeRun: run,
-              cardCount: cards.length,
-              onRunCreated: id => {
-                selectRun(id)
-                setTab('kanban')
-              },
-              onOpenExternal: openControllerSession,
-              onCollapse: () => toggleChat(false)
-            }),
-          jsxs('div', {
-            className: 'flex min-w-0 flex-1 overflow-hidden',
-            children: [
-              tab === 'kanban' &&
-                (!run
-                  ? jsxs('div', {
-                      className: 'flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center',
-                      children: [
-                        jsx(EmptyState, {
-                          title: '还没有运行中的 Swarm 项目',
-                          description: '点击右上角「+ 新建项目」创建并行的 Swarm 任务板，或直接在左侧架构师对话面板输入目标开始。'
-                        }),
-                        jsxs('div', {
-                          className: 'flex items-center gap-2',
+          tab === 'kanban' &&
+            jsxs('div', {
+              className: 'flex min-h-0 flex-1 gap-2 overflow-x-auto px-4 pt-3 pb-3',
+              children: [
+                jsx(TeamTriageColumn, {
+                  ctx,
+                  activeRun: run,
+                  boardMessages: messages,
+                  cards,
+                  onSelectCardId: id => setSelectedCardId(id),
+                  onRunCreated: id => {
+                    selectRun(id)
+                    setTab('kanban')
+                  },
+                  onOpenExternal: openControllerSession,
+                  onOpenLogs: () => setTab('logs'),
+                  onToolLogsChange: setToolLogs
+                }),
+                run &&
+                  COLUMNS.map(col => {
+                    const colCards = filteredCards.filter(c =>
+                      col.id === 'blocked' ? c.status === 'blocked' || c.status === 'interrupted' : c.status === col.id
+                    )
+                    const override = colOverrides[col.id]
+                    const autoCollapsed = boardHasWork && colCards.length === 0
+                    const isCollapsed = override ? override === 'collapsed' : autoCollapsed
+
+                    if (isCollapsed) {
+                      return jsxs(
+                        'button',
+                        {
+                          type: 'button',
+                          onClick: () => toggleColumn(col.id, true),
+                          title: `展开「${col.title}」`,
+                          className: 'flex h-full w-8 shrink-0 flex-col items-center gap-1.5 rounded-lg bg-[color-mix(in_srgb,var(--ui-bg-quinary,var(--muted))_55%,transparent)] p-2 transition-colors hover:bg-(--ui-bg-quinary,var(--muted))',
                           children: [
-                            jsxs(Button, {
-                              size: 'sm',
-                              onClick: () => setNewRunOpen(true),
-                              children: [jsx(Codicon, { name: 'add', size: '0.8rem' }), '新建 Swarm 项目']
+                            jsx('span', {
+                              className: 'grid h-5 shrink-0 place-items-center',
+                              children: jsx('span', { className: 'size-1.5 rounded-full', style: { backgroundColor: col.color } })
                             }),
-                            !chatOpen &&
-                              jsx(Button, {
-                                size: 'sm',
-                                variant: 'outline',
-                                onClick: () => toggleChat(true),
-                                children: '展开架构师对话'
-                              })
+                            jsx('span', {
+                              className: 'text-[0.6875rem] font-medium tracking-wide text-(--ui-text-tertiary,var(--muted-foreground)) [writing-mode:vertical-rl]',
+                              children: col.title
+                            }),
+                            colCards.length > 0 &&
+                              jsx('span', { className: 'text-[0.625rem] tabular-nums text-(--ui-text-quaternary,var(--muted-foreground))', children: colCards.length })
                           ]
-                        })
-                      ]
-                    })
-                  : jsx('div', {
-                      className: 'flex min-h-0 flex-1 gap-2 overflow-x-auto px-4 pt-3 pb-3',
-                      children: COLUMNS.map(col => {
-                        const colCards = filteredCards.filter(c =>
-                          col.id === 'blocked' ? c.status === 'blocked' || c.status === 'interrupted' : c.status === col.id
-                        )
-                        const override = colOverrides[col.id]
-                        const autoCollapsed = boardHasWork && colCards.length === 0
-                        const isCollapsed = override ? override === 'collapsed' : autoCollapsed
+                        },
+                        col.id
+                      )
+                    }
 
-                        if (isCollapsed) {
-                          return jsxs(
-                            'button',
-                            {
-                              type: 'button',
-                              onClick: () => toggleColumn(col.id, true),
-                              title: `展开「${col.title}」`,
-                              className: 'flex h-full w-8 shrink-0 flex-col items-center gap-1.5 rounded-lg bg-[color-mix(in_srgb,var(--ui-bg-quinary,var(--muted))_55%,transparent)] p-2 transition-colors hover:bg-(--ui-bg-quinary,var(--muted))',
-                              children: [
-                                jsx('span', {
-                                  className: 'grid h-5 shrink-0 place-items-center',
-                                  children: jsx('span', { className: 'size-1.5 rounded-full', style: { backgroundColor: col.color } })
-                                }),
-                                jsx('span', {
-                                  className: 'text-[0.6875rem] font-medium tracking-wide text-(--ui-text-tertiary,var(--muted-foreground)) [writing-mode:vertical-rl]',
-                                  children: col.title
-                                }),
-                                colCards.length > 0 &&
-                                  jsx('span', { className: 'text-[0.625rem] tabular-nums text-(--ui-text-quaternary,var(--muted-foreground))', children: colCards.length })
-                              ]
-                            },
-                            col.id
-                          )
-                        }
-
-                        return jsxs(
-                          'div',
-                          {
-                            className: 'group/col flex h-full w-64 shrink-0 flex-col rounded-lg bg-[color-mix(in_srgb,var(--ui-bg-quinary,var(--muted))_55%,transparent)] p-2 transition-colors',
-                            children: [
-                              jsxs('header', {
-                                className: 'mb-1.5 flex h-5 shrink-0 items-center gap-1.5 px-1',
-                                children: [
-                                  jsx('span', { className: 'size-1.5 shrink-0 rounded-full', style: { backgroundColor: col.color } }),
-                                  jsx('span', { className: 'truncate text-[0.6875rem] font-medium text-(--ui-text-tertiary,var(--muted-foreground))', children: col.title }),
-                                  jsx('span', { className: 'text-[0.625rem] tabular-nums text-(--ui-text-quaternary,var(--muted-foreground))', children: colCards.length }),
-                                  jsx('button', {
-                                    type: 'button',
-                                    title: `折叠「${col.title}」`,
-                                    className: 'ml-auto grid size-5 place-items-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background/60 hover:text-foreground focus-visible:opacity-100 group-hover/col:opacity-100',
-                                    onClick: () => toggleColumn(col.id, false),
-                                    children: jsx(Codicon, { name: 'chevron-left', size: '0.75rem' })
-                                  })
-                                ]
-                              }),
-                              jsxs('div', {
-                                className: 'relative flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto',
-                                children: [
-                                  col.id === 'contract' &&
-                                    jsx('button', {
-                                      type: 'button',
-                                      title: '在此列添加并行任务卡',
-                                      onClick: () => setNewCardOpen(true),
-                                      className: 'flex shrink-0 items-center justify-center rounded-md border border-dashed border-(--ui-stroke-secondary,var(--border)) py-1.5 text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground',
-                                      children: jsx(Codicon, { name: 'add', size: '0.8rem' })
-                                    }),
-                                  colCards.length > 0
-                                    ? colCards.map(card => {
-                                        const subKey = card.verifier_subagent_id || card.subagent_id
-                                        return jsx(
-                                          CardTile,
-                                          {
-                                            card,
-                                            liveInfo: subKey ? liveBySubId[subKey] : null,
-                                            isStalled: stalledSet.has(card.id),
-                                            selected: selectedCardId === card.id,
-                                            onSelect: c => setSelectedCardId(c.id)
-                                          },
-                                          card.id
-                                        )
-                                      })
-                                    : col.id !== 'contract' &&
-                                      jsx('div', {
-                                        className: 'pointer-events-none flex flex-1 items-center justify-center text-[0.6875rem] text-(--ui-text-quaternary,var(--muted-foreground))',
-                                        children: '空'
-                                      })
-                                ]
-                              })
-                            ]
-                          },
-                          col.id
-                        )
-                      })
-                    })),
-              tab === 'contract' &&
-                jsx(ScrollArea, {
-                  className: 'min-h-0 flex-1 px-5 py-4',
-                  children: !run
-                    ? jsx(EmptyState, { title: '暂无进行中的项目', description: '新建项目后，架构师锁定的范围契约与合并队列会显示在这里。' })
-                    : jsxs('div', {
-                        className: 'mx-auto flex max-w-4xl flex-col gap-4 text-xs',
+                    return jsxs(
+                      'div',
+                      {
+                        className: 'group/col flex h-full w-64 shrink-0 flex-col rounded-lg bg-[color-mix(in_srgb,var(--ui-bg-quinary,var(--muted))_55%,transparent)] p-2 transition-colors',
                         children: [
-                          jsxs('div', {
-                            className: 'flex flex-col gap-1.5',
+                          jsxs('header', {
+                            className: 'mb-1.5 flex h-5 shrink-0 items-center gap-1.5 px-1',
                             children: [
-                              jsx('div', { className: 'font-semibold text-foreground', children: '已锁定接口契约与目录分工' }),
-                              jsx('div', {
-                                className: 'rounded-lg border border-border bg-card p-3 shadow-xs',
-                                children: run.contract_md
-                                  ? jsx(MarkdownBox, { text: run.contract_md })
-                                  : jsx('span', { className: 'text-muted-foreground', children: run.mode === 'audit' ? '当前为只读审查模式，无需重型契约即可直接派发侦察任务。' : '架构师尚未锁定接口契约。' })
+                              jsx('span', { className: 'size-1.5 shrink-0 rounded-full', style: { backgroundColor: col.color } }),
+                              jsx('span', { className: 'truncate text-[0.6875rem] font-medium text-(--ui-text-tertiary,var(--muted-foreground))', children: col.title }),
+                              jsx('span', { className: 'text-[0.625rem] tabular-nums text-(--ui-text-quaternary,var(--muted-foreground))', children: colCards.length }),
+                              jsx('button', {
+                                type: 'button',
+                                title: `折叠「${col.title}」`,
+                                className: 'ml-auto grid size-5 place-items-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background/60 hover:text-foreground focus-visible:opacity-100 group-hover/col:opacity-100',
+                                onClick: () => toggleColumn(col.id, false),
+                                children: jsx(Codicon, { name: 'chevron-left', size: '0.75rem' })
                               })
                             ]
                           }),
                           jsxs('div', {
-                            className: 'flex flex-col gap-1.5',
+                            className: 'relative flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto',
                             children: [
-                              jsx('div', { className: 'font-semibold text-foreground', children: '验收标准命令清单' }),
-                              run.dod_commands && run.dod_commands.length > 0
-                                ? jsxs('div', {
-                                    className: 'flex flex-col gap-1',
-                                    children: run.dod_commands.map((cmd, idx) =>
-                                      jsx(
-                                        'div',
-                                        {
-                                          className: 'rounded-md border border-border bg-card px-3 py-1.5 font-mono text-[0.6875rem]',
-                                          children: cmd
-                                        },
-                                        idx
-                                      )
+                              col.id === 'contract' &&
+                                jsx('button', {
+                                  type: 'button',
+                                  title: '在此列添加并行任务卡',
+                                  onClick: () => setNewCardOpen(true),
+                                  className: 'flex shrink-0 items-center justify-center rounded-md border border-dashed border-(--ui-stroke-secondary,var(--border)) py-1.5 text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground',
+                                  children: jsx(Codicon, { name: 'add', size: '0.8rem' })
+                                }),
+                              colCards.length > 0
+                                ? colCards.map(card => {
+                                    const subKey = card.verifier_subagent_id || card.subagent_id
+                                    return jsx(
+                                      CardTile,
+                                      {
+                                        card,
+                                        liveInfo: subKey ? liveBySubId[subKey] : null,
+                                        isStalled: stalledSet.has(card.id),
+                                        selected: selectedCardId === card.id,
+                                        multiChecked: selectedCardIds.has(card.id),
+                                        onSelect: c => setSelectedCardId(c.id),
+                                        onToggleCheck: toggleCardCheck
+                                      },
+                                      card.id
                                     )
                                   })
-                                : jsx('div', { className: 'text-muted-foreground', children: '未指定自动化验收命令。' })
-                            ]
-                          }),
-                          jsxs('div', {
-                            className: 'flex flex-col gap-1.5',
-                            children: [
-                              jsx('div', { className: 'font-semibold text-foreground', children: `分支合并队列 (${merges.length})` }),
-                              merges.length === 0
-                                ? jsx('div', { className: 'text-muted-foreground', children: run.mode === 'audit' ? '只读审查模式不修改代码，无待合并分支。' : '暂无待合并分支，审查通过后会自动入队合并。' })
-                                : jsxs('div', {
-                                    className: 'flex flex-col gap-2',
-                                    children: merges.map(mq => {
-                                      const mb = MERGE_BADGE[mq.status] || { label: mq.status, variant: 'muted' }
-                                      const canRetry = mq.status === 'conflict' || mq.status === 'failed'
-                                      return jsxs(
-                                        'div',
-                                        {
-                                          className: 'flex flex-col gap-1 rounded-md border border-border bg-card p-3 shadow-xs',
-                                          children: [
-                                            jsxs('div', {
-                                              className: 'flex items-center justify-between gap-2',
-                                              children: [
-                                                jsxs('div', {
-                                                  className: 'flex items-center gap-2',
-                                                  children: [
-                                                    jsx(Badge, { variant: mb.variant, children: mb.label }),
-                                                    jsx('span', { className: 'font-mono text-[0.6875rem]', children: mq.branch })
-                                                  ]
-                                                }),
-                                                canRetry &&
-                                                  jsx(Button, {
-                                                    size: 'xs',
-                                                    variant: 'secondary',
-                                                    disabled: retryMergeMut.isPending,
-                                                    onClick: () => retryMergeMut.mutate(mq.id),
-                                                    children: '重试合并'
-                                                  })
-                                              ]
-                                            }),
-                                            mq.detail &&
-                                              jsx('div', { className: 'text-[0.6875rem] text-muted-foreground', children: mq.detail })
-                                          ]
-                                        },
-                                        mq.id
-                                      )
-                                    })
+                                : col.id !== 'contract' &&
+                                  jsx('div', {
+                                    className: 'pointer-events-none flex flex-1 items-center justify-center text-[0.6875rem] text-(--ui-text-quaternary,var(--muted-foreground))',
+                                    children: '空'
                                   })
                             ]
                           })
                         ]
-                      })
-                }),
-              tab === 'feed' &&
-                jsx(ScrollArea, {
-                  className: 'min-h-0 flex-1 px-5 py-4',
-                  children: messages.length === 0
-                    ? jsx(EmptyState, { title: '暂无团队消息', description: '任务派发、契约锁定、审查打回与阻塞提醒都会按时间留痕在这里。' })
-                    : jsxs('div', {
-                        className: 'mx-auto flex max-w-4xl flex-col gap-2',
-                        children: messages.map(m =>
-                          jsxs(
-                            'div',
-                            {
-                              className: 'rounded-md border border-border bg-card p-3 text-xs shadow-xs',
-                              children: [
-                                jsxs('div', {
-                                  className: 'mb-1 flex items-center justify-between gap-2',
-                                  children: [
-                                    jsxs('div', {
-                                      className: 'flex items-center gap-1.5',
+                      },
+                      col.id
+                    )
+                  })
+              ]
+            }),
+          tab === 'contract' &&
+            jsx(ScrollArea, {
+              className: 'min-h-0 flex-1 px-5 py-4',
+              children: !run
+                ? jsx(EmptyState, { title: '暂无进行中的项目', description: '新建项目后，架构师锁定的范围契约与合并队列会显示在这里。' })
+                : jsxs('div', {
+                    className: 'mx-auto flex max-w-4xl flex-col gap-4 text-xs',
+                    children: [
+                      jsxs('div', {
+                        className: 'flex flex-col gap-1.5',
+                        children: [
+                          jsx('div', { className: 'font-semibold text-foreground', children: '已锁定接口契约与目录分工' }),
+                          jsx('div', {
+                            className: 'rounded-lg border border-border bg-card p-3 shadow-xs',
+                            children: run.contract_md
+                              ? jsx(MarkdownBox, { text: run.contract_md })
+                              : jsx('span', { className: 'text-muted-foreground', children: run.mode === 'audit' ? '当前为只读审查模式，无需重型契约即可直接派发侦察任务。' : '架构师尚未锁定接口契约。' })
+                          })
+                        ]
+                      }),
+                      jsxs('div', {
+                        className: 'flex flex-col gap-1.5',
+                        children: [
+                          jsx('div', { className: 'font-semibold text-foreground', children: '验收标准命令清单' }),
+                          run.dod_commands && run.dod_commands.length > 0
+                            ? jsxs('div', {
+                                className: 'flex flex-col gap-1',
+                                children: run.dod_commands.map((cmd, idx) =>
+                                  jsx(
+                                    'div',
+                                    {
+                                      className: 'rounded-md border border-border bg-card px-3 py-1.5 font-mono text-[0.6875rem]',
+                                      children: cmd
+                                    },
+                                    idx
+                                  )
+                                )
+                              })
+                            : jsx('div', { className: 'text-muted-foreground', children: '未指定自动化验收命令。' })
+                        ]
+                      }),
+                      jsxs('div', {
+                        className: 'flex flex-col gap-1.5',
+                        children: [
+                          jsx('div', { className: 'font-semibold text-foreground', children: `分支合并队列 (${merges.length})` }),
+                          merges.length === 0
+                            ? jsx('div', { className: 'text-muted-foreground', children: run.mode === 'audit' ? '只读审查模式不修改代码，无待合并分支。' : '暂无待合并分支，审查通过后会自动入队合并。' })
+                            : jsxs('div', {
+                                className: 'flex flex-col gap-2',
+                                children: merges.map(mq => {
+                                  const mb = MERGE_BADGE[mq.status] || { label: mq.status, variant: 'muted' }
+                                  const canRetry = mq.status === 'conflict' || mq.status === 'failed'
+                                  return jsxs(
+                                    'div',
+                                    {
+                                      className: 'flex flex-col gap-1 rounded-md border border-border bg-card p-3 shadow-xs',
                                       children: [
-                                        jsx(Badge, {
-                                          variant: m.kind === 'blocker' ? 'destructive' : m.kind === 'contract' ? 'default' : 'muted',
-                                          children: m.kind
+                                        jsxs('div', {
+                                          className: 'flex items-center justify-between gap-2',
+                                          children: [
+                                            jsxs('div', {
+                                              className: 'flex items-center gap-2',
+                                              children: [
+                                                jsx(Badge, { variant: mb.variant, children: mb.label }),
+                                                jsx('span', { className: 'font-mono text-[0.6875rem]', children: mq.branch })
+                                              ]
+                                            }),
+                                            canRetry &&
+                                              jsx(Button, {
+                                                size: 'xs',
+                                                variant: 'secondary',
+                                                disabled: retryMergeMut.isPending,
+                                                onClick: () => retryMergeMut.mutate(mq.id),
+                                                children: '重试合并'
+                                              })
+                                          ]
                                         }),
-                                        jsx('span', { className: 'font-semibold text-foreground', children: `@${m.author}` })
+                                        mq.detail &&
+                                          jsx('div', { className: 'text-[0.6875rem] text-muted-foreground', children: mq.detail })
                                       ]
-                                    }),
-                                    m.card_id && jsx('span', { className: 'font-mono text-[0.625rem] text-muted-foreground', children: m.card_id })
-                                  ]
-                                }),
-                                jsx(MarkdownBox, { text: m.body })
-                              ]
-                            },
-                            m.seq
-                          )
-                        )
+                                    },
+                                    mq.id
+                                  )
+                                })
+                              })
+                        ]
                       })
-                }),
-              tab === 'roles' &&
-                jsx(ScrollArea, {
-                  className: 'min-h-0 flex-1 px-5 py-4',
-                  children: jsxs('div', {
-                    className: 'mx-auto grid max-w-5xl grid-cols-1 gap-3 md:grid-cols-2',
-                    children: roles.map(r => {
-                      const skills = extractSkillLabels(r.skill_routing)
-                      const modelText = r.model
-                        ? `${r.provider ? `${r.provider} / ` : ''}${r.model}`
-                        : '跟随当前主模型'
-                      return jsxs(
+                    ]
+                  })
+            }),
+          tab === 'logs' &&
+            jsx(ScrollArea, {
+              className: 'min-h-0 flex-1 px-5 py-4',
+              children: toolLogs.length === 0
+                ? jsx(EmptyState, { title: '暂无底层工具调用日志', description: '架构师调用工具的具体操作轨迹会自动收纳在这里，不干扰左侧分诊沟通流。' })
+                : jsxs('div', {
+                    className: 'mx-auto flex max-w-4xl flex-col gap-1.5 font-mono text-xs',
+                    children: toolLogs.map((tl, idx) =>
+                      jsxs(
                         'div',
                         {
-                          className: 'flex flex-col gap-2.5 rounded-lg border border-border bg-card p-4 text-xs shadow-xs',
+                          className: 'flex items-center gap-2 rounded-md border border-border bg-card px-3 py-2 text-[0.6875rem]',
                           children: [
-                            jsxs('div', {
-                              className: 'flex items-center justify-between gap-2',
-                              children: [
-                                jsxs('div', {
-                                  className: 'flex items-center gap-2',
-                                  children: [
-                                    jsx(Badge, { variant: 'default', children: r.badge }),
-                                    jsx('span', { className: 'text-sm font-semibold text-foreground', children: r.title })
-                                  ]
-                                }),
-                                jsx(Badge, {
-                                  variant: r.stateless ? 'muted' : 'success',
-                                  children: r.stateless ? '无状态专注干活' : '主控保留长期记忆'
-                                })
-                              ]
-                            }),
-                            jsx('div', { className: 'text-xs leading-relaxed text-muted-foreground', children: r.description }),
-                            jsxs('div', {
-                              className: 'flex flex-wrap items-center gap-1.5',
-                              children: skills.map(label =>
-                                jsx(Badge, { key: label, variant: 'muted', children: label }, label)
-                              )
-                            }),
-                            jsxs('div', {
-                              className: 'flex items-center justify-between border-t border-border pt-2 text-[0.6875rem]',
-                              children: [
-                                jsx('span', { className: 'text-muted-foreground', children: `当前模型：${modelText}` }),
-                                jsx(Button, {
-                                  size: 'xs',
-                                  variant: 'ghost',
-                                  onClick: () => host.navigate('/settings'),
-                                  children: '调整模型'
-                                })
-                              ]
-                            })
+                            jsx(StatusDot, { tone: 'good' }),
+                            jsx('span', { className: 'shrink-0 font-semibold text-foreground', children: tl.name }),
+                            tl.context && jsx('span', { className: 'min-w-0 flex-1 truncate text-muted-foreground', children: tl.context }),
+                            tl.ts && jsx('span', { className: 'shrink-0 text-[0.625rem] text-muted-foreground/70', children: formatClock(tl.ts) })
                           ]
                         },
-                        r.id
+                        `${tl.id}-${idx}`
                       )
-                    })
+                    )
                   })
-                }),
-              tab === 'kanban' &&
-                selectedCard &&
-                jsx(CardDetailDrawer, {
-                  ctx,
-                  runId: activeRunId,
-                  card: selectedCard,
-                  liveInfo: (selectedCard.verifier_subagent_id || selectedCard.subagent_id)
-                    ? liveBySubId[selectedCard.verifier_subagent_id || selectedCard.subagent_id]
-                    : null,
-                  runtimeSid,
-                  onClose: () => setSelectedCardId('')
+            }),
+          tab === 'roles' &&
+            jsx(ScrollArea, {
+              className: 'min-h-0 flex-1 px-5 py-4',
+              children: jsxs('div', {
+                className: 'mx-auto grid max-w-5xl grid-cols-1 gap-3 md:grid-cols-2',
+                children: roles.map(r => {
+                  const skills = extractSkillLabels(r.skill_routing)
+                  const modelText = r.model
+                    ? `${r.provider ? `${r.provider} / ` : ''}${r.model}`
+                    : '跟随当前主模型'
+                  return jsxs(
+                    'div',
+                    {
+                      className: 'flex flex-col gap-2.5 rounded-lg border border-border bg-card p-4 text-xs shadow-xs',
+                      children: [
+                        jsxs('div', {
+                          className: 'flex items-center justify-between gap-2',
+                          children: [
+                            jsxs('div', {
+                              className: 'flex items-center gap-2',
+                              children: [
+                                jsx(Badge, { variant: 'default', children: r.badge }),
+                                jsx('span', { className: 'text-sm font-semibold text-foreground', children: r.title })
+                              ]
+                            }),
+                            jsx(Badge, {
+                              variant: r.stateless ? 'muted' : 'success',
+                              children: r.stateless ? '无状态专注干活' : '主控保留长期记忆'
+                            })
+                          ]
+                        }),
+                        jsx('div', { className: 'text-xs leading-relaxed text-muted-foreground', children: r.description }),
+                        jsxs('div', {
+                          className: 'flex flex-wrap items-center gap-1.5',
+                          children: skills.map(label =>
+                            jsx(Badge, { key: label, variant: 'muted', children: label }, label)
+                          )
+                        }),
+                        jsxs('div', {
+                          className: 'flex items-center justify-between border-t border-border pt-2 text-[0.6875rem]',
+                          children: [
+                            jsx('span', { className: 'text-muted-foreground', children: `当前模型：${modelText}` }),
+                            jsx(Button, {
+                              size: 'xs',
+                              variant: 'ghost',
+                              onClick: () => host.navigate('/settings'),
+                              children: '调整模型'
+                            })
+                          ]
+                        })
+                      ]
+                    },
+                    r.id
+                  )
                 })
-            ]
-          })
+              })
+            }),
+          tab === 'kanban' &&
+            selectedCard &&
+            jsx(CardDetailDrawer, {
+              ctx,
+              runId: activeRunId,
+              card: selectedCard,
+              liveInfo: (selectedCard.verifier_subagent_id || selectedCard.subagent_id)
+                ? liveBySubId[selectedCard.verifier_subagent_id || selectedCard.subagent_id]
+                : null,
+              runtimeSid,
+              onClose: () => setSelectedCardId('')
+            })
         ]
       }),
+      tab === 'kanban' &&
+        selectedCardIds.size > 0 &&
+        jsxs('div', {
+          className: 'pointer-events-auto fixed bottom-5 left-1/2 z-30 flex -translate-x-1/2 items-center gap-3 rounded-full border border-border bg-card px-4 py-1.5 text-xs shadow-lg',
+          children: [
+            jsx('span', { className: 'font-medium text-foreground', children: `已选 ${selectedCardIds.size} 张卡片` }),
+            jsx(Button, {
+              size: 'xs',
+              variant: 'destructive',
+              disabled: bulkDeleteCardsMut.isPending,
+              onClick: () => bulkDeleteCardsMut.mutate(Array.from(selectedCardIds)),
+              children: bulkDeleteCardsMut.isPending ? '删除中…' : '批量删除'
+            }),
+            jsx(Button, {
+              size: 'xs',
+              variant: 'ghost',
+              onClick: () => setSelectedCardIds(new Set()),
+              children: '取消选择'
+            })
+          ]
+        }),
       jsx(NewCardDialog, {
         ctx,
         open: newCardOpen,
@@ -2338,49 +2753,20 @@ function WarRoom({ ctx }) {
           setTab('kanban')
         }
       }),
-      jsx(Dialog, {
-        open: Boolean(deleteRunTarget),
-        onOpenChange: v => {
-          if (!v && !deleteRunMut.isPending) setDeleteRunTarget(null)
-        },
-        children: jsxs(DialogContent, {
-          className: 'w-[min(28rem,92vw)] max-w-none',
-          children: [
-            jsx(DialogHeader, {
-              children: jsx(DialogTitle, { children: '删除 Swarm 项目' })
-            }),
-            jsxs('div', {
-              className: 'flex flex-col gap-2 text-xs text-muted-foreground',
-              children: [
-                jsx('div', {
-                  className: 'text-foreground',
-                  children: `确定要删除项目「${deleteRunTarget?.title || ''}」吗？`
-                }),
-                jsx('div', {
-                  children: '该操作会删除该项目下的所有任务卡、协作消息与合并记录（不会删除你的项目代码仓库或主对话会话记录）。'
-                })
-              ]
-            }),
-            jsxs(DialogFooter, {
-              children: [
-                jsx(Button, {
-                  variant: 'ghost',
-                  size: 'sm',
-                  disabled: deleteRunMut.isPending,
-                  onClick: () => setDeleteRunTarget(null),
-                  children: '取消'
-                }),
-                jsx(Button, {
-                  variant: 'destructive',
-                  size: 'sm',
-                  disabled: deleteRunMut.isPending || !deleteRunTarget,
-                  onClick: () => deleteRunTarget && deleteRunMut.mutate(deleteRunTarget.id),
-                  children: deleteRunMut.isPending ? '删除中…' : '确认删除'
-                })
-              ]
-            })
-          ]
-        })
+      jsx(ManageRunsDialog, {
+        ctx,
+        open: manageRunsState.open,
+        onClose: () => setManageRunsState({ open: false, initialIds: [] }),
+        runs,
+        initialSelectedIds: manageRunsState.initialIds,
+        onDeleted: deletedIds => {
+          if (deletedIds.includes(pickedRunId)) {
+            setPickedRunId('')
+            ctx.storage?.set?.('pickedRunId', '')
+          }
+          setSelectedCardId('')
+          setSelectedCardIds(new Set())
+        }
       })
     ]
   })

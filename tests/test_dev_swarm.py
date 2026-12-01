@@ -187,6 +187,10 @@ class TestRolesAndSkillLoader(unittest.TestCase):
                 contract_md=huge_contract,
                 repo_path=td,
                 max_chars=26000,
+                recent_messages=[
+                    {"author": "architect", "body": "请 @后端 与 @前端 对齐 /v1/orders 字段。"},
+                    {"author": "researcher", "body": "已完成依赖拓扑排查。"},
+                ],
             )
         self.assertLessEqual(len(ctx_text), 26000)
         self.assertIn("api/orders.py", ctx_text)
@@ -194,6 +198,9 @@ class TestRolesAndSkillLoader(unittest.TestCase):
         self.assertIn("Rule 1: Always run tests.", ctx_text)
         self.assertIn("systematic-debugging.md", ctx_text)
         self.assertIn("receiving-code-review.md", ctx_text)
+        self.assertIn("## Team Discussion Context", ctx_text)
+        self.assertIn("@architect", ctx_text)
+        self.assertIn("请 @后端 与 @前端 对齐 /v1/orders 字段。", ctx_text)
 
 
 class TestOrchestratorGuardsAndLifecycle(unittest.TestCase):
@@ -512,6 +519,34 @@ class TestFastApiAndDesktopPlugin(unittest.TestCase):
         remaining_ids = [r["id"] for r in self.client.get("/api/plugins/dev-swarm/runs").json()["runs"]]
         self.assertEqual(remaining_ids, [r2["id"]])
 
+        # POST deletion aliases + batch-delete work identically (for desktop/proxy compatibility)
+        r3 = self.db.create_run(title="Beta", goal="G3")
+        r4 = self.db.create_run(title="Gamma", goal="G4")
+        c3_resp = self.client.post(
+            f"/api/plugins/dev-swarm/runs/{r3['id']}/cards",
+            json={"title": "Card 3", "goal": "Goal 3", "role": "researcher"},
+        )
+        self.assertEqual(c3_resp.status_code, 200)
+        cid3 = c3_resp.json()["card"]["id"]
+
+        post_del_card = self.client.post(f"/api/plugins/dev-swarm/runs/{r3['id']}/cards/{cid3}/delete")
+        self.assertEqual(post_del_card.status_code, 200)
+        self.assertEqual(post_del_card.json()["deleted"], cid3)
+        self.assertIsNone(self.db.get_card(cid3))
+
+        post_del_run = self.client.post(f"/api/plugins/dev-swarm/runs/{r3['id']}/delete")
+        self.assertEqual(post_del_run.status_code, 200)
+        self.assertEqual(post_del_run.json()["deleted"], r3["id"])
+        self.assertEqual(self.client.get(f"/api/plugins/dev-swarm/runs/{r3['id']}").status_code, 404)
+
+        batch_del = self.client.post(
+            "/api/plugins/dev-swarm/runs/batch-delete",
+            json={"run_ids": [r2["id"], r4["id"]]},
+        )
+        self.assertEqual(batch_del.status_code, 200)
+        self.assertEqual(batch_del.json()["deleted"], [r2["id"], r4["id"]])
+        self.assertEqual(self.client.get("/api/plugins/dev-swarm/runs").json()["runs"], [])
+
 
 class TestAuditModeAndV04Fixes(unittest.TestCase):
     def setUp(self) -> None:
@@ -691,12 +726,24 @@ class TestSameCardVerifierLoopWatchdogAndSlash(unittest.TestCase):
         # 4. Developer retries -> Verifier approves -> card becomes 'done' AND enqueues into merge_queue!
         adv2 = json.loads(self.orch.tool_advance({"run_id": rid}))
         dev_sa2 = adv2["launched"][0]["subagent_id"]
+        # Verify worker context on retry received recent team handoff discussion
+        retry_req = self.ctx.subagent_lifecycle.requests[-1]
+        retry_ctx = " ".join(str(v) for v in retry_req.__dict__.values())
+        self.assertIn("## Team Discussion Context", retry_ctx)
+        self.assertIn("Missing aria-label", retry_ctx)
+
         self.orch.hook_subagent_start(child_subagent_id=dev_sa2, child_session_id="cs_dev2", parent_session_id="ses_parent_1")
         self.orch.hook_subagent_stop(child_session_id="cs_dev2", child_status="completed", child_summary="Added aria-label.")
         adv3 = json.loads(self.orch.tool_advance({"run_id": rid}))
         ver_sa2 = adv3["launched_verifiers"][0]["subagent_id"]
         self.orch.hook_subagent_start(child_subagent_id=ver_sa2, child_session_id="cs_ver2", parent_session_id="ses_parent_1")
         self.orch.hook_subagent_stop(child_session_id="cs_ver2", child_status="completed", child_summary="VERDICT: APPROVE")
+
+        # Verify natural Chinese team handoff discussion was posted to board_messages
+        msgs = "\n".join(f"{m['author']}:{m['body']}" for m in self.db.list_messages(rid, limit=50))
+        self.assertIn("已认领", msgs)
+        self.assertIn("@审查测试", msgs)
+        self.assertIn("审查未通过", msgs)
 
         self.assertEqual(self.db.get_card(cid)["status"], "done")
         merges = self.db.list_merge_queue(rid)

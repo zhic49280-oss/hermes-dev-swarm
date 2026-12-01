@@ -193,6 +193,7 @@ class DevSwarmOrchestrator:
         card_for_ctx = {**card, "attempt": max(1, attempt)}
         if goal_override:
             card_for_ctx["goal"] = goal_override
+        recent_messages = self.db.list_messages(run["id"], limit=10)
         worker_context = build_worker_context(
             role=context_role,
             stage=stage,
@@ -200,6 +201,7 @@ class DevSwarmOrchestrator:
             card=card_for_ctx,
             contract_md=run["contract_md"],
             repo_path=run["repo_path"],
+            recent_messages=recent_messages,
         )
         allowed = resolve_allowed_toolsets(context_role, parent_enabled)
         provider, model = self._resolve_role_route(context_role)
@@ -262,16 +264,18 @@ class DevSwarmOrchestrator:
             status="verifying" if is_verifier else "running",
             reset_claim=True,
         )
-        badge = BUILT_IN_ROLES[context_role].badge
+        spec = BUILT_IN_ROLES[context_role]
+        assign_note = (
+            f"已接手对「{card['title']}」的对抗审查，开始核验契约合规与实测表现。"
+            if is_verifier
+            else f"已认领「{card['title']}」（Wave {card['wave']} · 第 {max(1, attempt)} 轮），开始执行。"
+        )
         self.db.post_message(
             run_id=run["id"],
             card_id=card["id"],
             author=context_role,
             kind="assignment",
-            body=(
-                f"Dispatched `[{badge}]` {worker_role} on `{card['title']}` "
-                f"(attempt {max(1, attempt)}, subagent `{handle.subagent_id}`)."
-            ),
+            body=assign_note,
         )
         return {"card_id": card["id"], "subagent_id": handle.subagent_id, "correlation_id": correlation_id, "worker_role": worker_role}
 
@@ -409,7 +413,7 @@ class DevSwarmOrchestrator:
             run_id=run_id,
             author="architect",
             kind="contract",
-            body=f"Interface contract locked ({len(contract_md)} chars). {len(added_cards)} card(s) attached.",
+            body=f"已锁定范围契约并拆解 {len(added_cards)} 张任务卡，各位成员按分工就位。",
         )
         self._emit_update(run_id, "contract.locked")
         return _json_out({"ok": True, "run": updated, "added_cards": added_cards})
@@ -755,9 +759,15 @@ class DevSwarmOrchestrator:
         is_verifier_run = mapping.get("worker_role") == "verifier" or card["role"] == "verifier"
         is_blocked_text = "BLOCKED:" in child_summary
         if is_blocked_text or child_status not in ("completed", "ok", "succeeded", ""):
-            reason = child_summary or f"Subagent ended with status={child_status or 'unknown'}"
+            reason = child_summary or f"子智能体异常结束（status={child_status or 'unknown'}）"
             self.db.update_card(card["id"], status="blocked", blocked_reason=reason, verifier_subagent_id="", summary=child_summary)
-            self.db.post_message(run_id=run["id"], card_id=card["id"], author="verifier" if is_verifier_run else card["role"], kind="blocker", body=reason)
+            self.db.post_message(
+                run_id=run["id"],
+                card_id=card["id"],
+                author="verifier" if is_verifier_run else card["role"],
+                kind="blocker",
+                body=f"在「{card['title']}」遇到阻塞，请求 @架构师 或人工介入：\n{reason[:400]}",
+            )
         elif is_verifier_run and _REJECT_RE.search(child_summary):
             new_rej = int(card.get("rejections") or 0) + 1
             hit_cap, cap_msg = check_rejection_limit(new_rej, run["max_card_rejections"])
@@ -771,12 +781,18 @@ class DevSwarmOrchestrator:
                 blocked_reason=cap_msg if hit_cap else "",
                 summary=child_summary,
             )
+            role_tag = {"frontend": "@前端", "backend": "@后端", "researcher": "@侦察员"}.get(card["role"], f"@{card['role']}")
+            msg_body = (
+                cap_msg
+                if hit_cap
+                else f"审查未通过（第 {new_rej} 轮），请 {role_tag} 针对以下问题修复：\n{child_summary[:400]}"
+            )
             self.db.post_message(
                 run_id=run["id"],
                 card_id=card["id"],
                 author="verifier",
                 kind="blocker" if hit_cap else "verdict",
-                body=cap_msg if hit_cap else child_summary,
+                body=msg_body,
             )
         elif not is_verifier_run and card["role"] in ("frontend", "backend"):
             self.db.update_card(card["id"], status="review", verifier_subagent_id="", summary=child_summary)
@@ -785,18 +801,24 @@ class DevSwarmOrchestrator:
                 card_id=card["id"],
                 author=card["role"],
                 kind="progress",
-                body=f"Ready for adversarial review: {child_summary[:400]}",
+                body=f"已完成「{card['title']}」，请 @审查测试 核验：\n{child_summary[:320]}",
             )
         else:
             self.db.update_card(card["id"], status="done", verifier_subagent_id="", summary=child_summary)
             if card.get("worktree_branch") and card["role"] != "researcher" and run["mode"] != "audit":
                 self.db.enqueue_merge(run["id"], card["id"], card["worktree_branch"])
+            if is_verifier_run:
+                done_body = f"审查通过「{card['title']}」，验收结论：\n{child_summary[:320]}"
+            elif card["role"] == "researcher":
+                done_body = f"已完成「{card['title']}」摸底，向 @架构师 汇报核心结论：\n{child_summary[:360]}"
+            else:
+                done_body = child_summary[:360] or f"已完成「{card['title']}」。"
             self.db.post_message(
                 run_id=run["id"],
                 card_id=card["id"],
                 author="verifier" if is_verifier_run else card["role"],
                 kind="verdict" if is_verifier_run else "progress",
-                body=child_summary[:500] or "Completed.",
+                body=done_body,
             )
 
         # Goal / Audit Mode automatic wakeup when an entire wave settles
