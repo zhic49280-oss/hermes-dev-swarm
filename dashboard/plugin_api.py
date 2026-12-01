@@ -90,6 +90,16 @@ class ApproveBody(BaseModel):
     mode: Optional[str] = None
 
 
+class CreateRunBody(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    goal: str = Field(..., min_length=1, max_length=8000)
+    mode: str = Field(default="collab", pattern="^(collab|goal)$")
+    repo_path: str = ""
+    base_branch: str = "main"
+    controller_session_key: str = ""
+    dod_commands: list[str] = Field(default_factory=list)
+
+
 class ModeBody(BaseModel):
     mode: str = Field(..., pattern="^(collab|goal)$")
 
@@ -100,7 +110,7 @@ class ReplyBody(BaseModel):
 
 @router.get("/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "plugin": "dev-swarm", "version": "0.1.0"}
+    return {"ok": True, "plugin": "dev-swarm", "version": "0.2.0"}
 
 
 @router.get("/runs")
@@ -109,18 +119,57 @@ def list_runs() -> dict[str, Any]:
     return {"ok": True, "runs": db.list_runs()}
 
 
+@router.post("/runs")
+def create_run(body: CreateRunBody) -> dict[str, Any]:
+    db, orch, pkg = _get_runtime()
+    from importlib import import_module
+
+    orch_mod = import_module(f"{pkg.__name__}.core.orchestrator")
+    cfg, _ = orch_mod.load_plugin_runtime_config()
+    run = db.create_run(
+        title=body.title.strip(),
+        goal=body.goal.strip(),
+        mode=body.mode,
+        repo_path=body.repo_path.strip(),
+        base_branch=(body.base_branch or "main").strip(),
+        controller_session_key=body.controller_session_key.strip(),
+        dod_commands=[c.strip() for c in body.dod_commands if str(c).strip()],
+        max_concurrent_workers=int(cfg.get("max_concurrent_workers") or 6),
+        max_card_rejections=int(cfg.get("max_card_rejections") or 4),
+        max_run_cost_usd=float(cfg.get("max_run_cost_usd") or 5.0),
+    )
+    db.post_message(
+        run_id=run["id"],
+        author="human",
+        kind="assignment",
+        body=f"Created swarm run `{run['id']}` ({run['mode']} mode): {run['title']}",
+    )
+    _broadcast_updated(run["id"], "run.created", orch)
+    return {"ok": True, "run": run}
+
+
 @router.get("/runs/{run_id}")
 def get_run_detail(run_id: str) -> dict[str, Any]:
-    db, _, _ = _get_runtime()
+    db, _, pkg = _get_runtime()
     run = db.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    from importlib import import_module
+
+    orch_mod = import_module(f"{pkg.__name__}.core.orchestrator")
+    cfg, _ = orch_mod.load_plugin_runtime_config()
+    stalled = db.check_stalled_cards(
+        run_id,
+        int(cfg.get("watchdog_timeout_seconds") or 180),
+        mark_blocked=False,
+    )
     return {
         "ok": True,
         "run": run,
         "cards": db.list_cards(run_id),
         "messages": db.list_messages(run_id),
         "merges": db.list_merge_queue(run_id),
+        "stalled_card_ids": [c["id"] for c in stalled],
     }
 
 
@@ -236,6 +285,31 @@ def reply_to_card(run_id: str, card_id: str, body: ReplyBody) -> dict[str, Any]:
         )
     _broadcast_updated(run_id, "card.replied", orch)
     return {"ok": True, "card": updated, "woke_controller": woke}
+
+
+@router.post("/runs/{run_id}/merges/{merge_id}/retry")
+def retry_merge_item(run_id: str, merge_id: int) -> dict[str, Any]:
+    db, orch, _ = _get_runtime()
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    updated = db.retry_merge(merge_id)
+    if not updated or updated.get("run_id") != run_id:
+        raise HTTPException(status_code=404, detail=f"Merge item not found: {merge_id}")
+    db.post_message(
+        run_id=run_id,
+        card_id=updated["card_id"],
+        author="human",
+        kind="system",
+        body=f"Re-queued merge for branch `{updated['branch']}`.",
+    )
+    woke = _wake_controller(
+        orch,
+        run,
+        f"Merge {merge_id} ({updated['branch']}) re-queued for run {run_id}. Call devswarm_advance(run_id='{run_id}').",
+    )
+    _broadcast_updated(run_id, "merge.requeued", orch)
+    return {"ok": True, "merge": updated, "woke_controller": woke}
 
 
 @router.get("/roles")

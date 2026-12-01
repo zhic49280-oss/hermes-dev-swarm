@@ -1,5 +1,5 @@
 /**
- * Dev Swarm — Native Hermes Desktop War Room Plugin.
+ * Dev Swarm — Native Hermes Desktop War Room Plugin (v0.2).
  *
  * Plain ESM (zero-build, no JSX syntax): imports strictly `@hermes/plugin-sdk`,
  * `react`, and `react/jsx-runtime`.
@@ -12,6 +12,7 @@ import {
   Badge,
   Button,
   EmptyState,
+  Input,
   PANES_AREA,
   ROUTES_AREA,
   SIDEBAR_NAV_AREA,
@@ -66,6 +67,23 @@ const PHASE_BADGE = {
   paused: { label: '已暂停', variant: 'warn' },
   completed: { label: '已完成', variant: 'success' },
   aborted: { label: '已终止', variant: 'destructive' }
+}
+
+const MERGE_BADGE = {
+  queued: { label: '排队合并', variant: 'muted' },
+  merging: { label: '合并中', variant: 'default' },
+  merged: { label: '已合入', variant: 'success' },
+  conflict: { label: '冲突阻塞', variant: 'destructive' },
+  failed: { label: '门禁失败', variant: 'destructive' }
+}
+
+function formatElapsed(lastActivityAt) {
+  if (!lastActivityAt) return ''
+  const sec = Math.max(0, Math.floor(Date.now() / 1000 - Number(lastActivityAt)))
+  if (sec < 60) return `${sec}s`
+  const min = Math.floor(sec / 60)
+  if (min < 60) return `${min}m`
+  return `${Math.floor(min / 60)}h`
 }
 
 function useLiveSync(ctx) {
@@ -205,11 +223,128 @@ function PlanApprovalCard({ ctx, attrs }) {
   })
 }
 
-function CardTile({ card, liveInfo, selected, onSelect }) {
+function NewRunPanel({ ctx, storedSid, onCreated, onClose }) {
+  const qc = useQueryClient()
+  const [title, setTitle] = useState('')
+  const [goal, setGoal] = useState('')
+  const [mode, setMode] = useState('collab')
+  const [repoPath, setRepoPath] = useState('')
+  const [dodText, setDodText] = useState('')
+
+  const createMut = useMutation({
+    mutationFn: () =>
+      ctx.rest('/runs', {
+        method: 'POST',
+        body: {
+          title: title.trim(),
+          goal: goal.trim(),
+          mode,
+          repo_path: repoPath.trim(),
+          controller_session_key: storedSid || '',
+          dod_commands: dodText
+            .split(/[\n;]/)
+            .map(s => s.trim())
+            .filter(Boolean)
+        }
+      }),
+    onSuccess: data => {
+      haptic('success')
+      qc.invalidateQueries({ queryKey: [ID] })
+      const rid = data && data.run && data.run.id ? data.run.id : ''
+      if (rid) {
+        onCreated(rid)
+        try {
+          host.composer?.submit?.(
+            null,
+            `请按 dev-swarm 技能编排刚创建的 Swarm 任务 \`${rid}\`（模式：${mode}）。先调用 devswarm_status(run_id="${rid}") 查看目标，按需派发 Wave 0 侦察，再锁定契约并推进波次。`
+          )
+        } catch (_e) {
+          // Composer may not be mounted if user is on full-page /dev-swarm
+        }
+      }
+      onClose()
+    },
+    onError: err => {
+      host.notifyError?.({ message: String(err && err.message ? err.message : err) })
+    }
+  })
+
+  return jsxs('div', {
+    className: 'border-b border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) p-3 text-xs',
+    children: [
+      jsxs('div', {
+        className: 'mb-2 flex items-center justify-between',
+        children: [
+          jsx('span', { className: 'font-semibold', children: '新建研发 Swarm 任务' }),
+          jsx(Button, { size: 'xs', variant: 'ghost', onClick: onClose, children: '取消' })
+        ]
+      }),
+      jsxs('div', {
+        className: 'grid grid-cols-1 gap-2 md:grid-cols-2',
+        children: [
+          jsx(Input, {
+            value: title,
+            onChange: e => setTitle(e.target.value),
+            placeholder: '任务标题（如：认证模块 JWT 迁移）'
+          }),
+          jsx(Input, {
+            value: repoPath,
+            onChange: e => setRepoPath(e.target.value),
+            placeholder: '仓库绝对路径（可选，如 E:\\vscode\\my-app）'
+          })
+        ]
+      }),
+      jsx('div', {
+        className: 'mt-2',
+        children: jsx(Textarea, {
+          rows: 2,
+          value: goal,
+          onChange: e => setGoal(e.target.value),
+          placeholder: '详细描述研发目标、架构约束和要交付的模块…'
+        })
+      }),
+      jsxs('div', {
+        className: 'mt-2 flex flex-wrap items-center justify-between gap-2',
+        children: [
+          jsxs('div', {
+            className: 'flex flex-1 items-center gap-2',
+            children: [
+              jsx(SegmentedControl, {
+                sizing: 'content',
+                value: mode,
+                onChange: setMode,
+                options: [
+                  { id: 'collab', label: '协作模式' },
+                  { id: 'goal', label: '目标模式' }
+                ]
+              }),
+              jsx(Input, {
+                className: 'flex-1',
+                value: dodText,
+                onChange: e => setDodText(e.target.value),
+                placeholder: 'DoD 验收命令（分号分隔，如 pytest; npm run build）'
+              })
+            ]
+          }),
+          jsx(Button, {
+            size: 'xs',
+            disabled: !title.trim() || !goal.trim() || createMut.isPending,
+            onClick: () => createMut.mutate(),
+            children: createMut.isPending ? '创建中…' : '创建并交由主控启动'
+          })
+        ]
+      })
+    ]
+  })
+}
+
+function CardTile({ card, liveInfo, isStalled, selected, onSelect }) {
   const roleInfo = ROLE_META[card.role] || { badge: '?', label: card.role }
   const isLive = Boolean(liveInfo && liveInfo.status === 'running')
+  const isVerifying = card.status === 'review' && Boolean(card.verifier_subagent_id)
   const isBlocked = card.status === 'blocked' || card.status === 'interrupted'
-  const dotTone = isLive ? 'good' : isBlocked ? 'bad' : card.status === 'done' ? 'good' : 'muted'
+  const dotTone = isStalled || isBlocked ? 'bad' : isLive || isVerifying ? 'good' : card.status === 'done' ? 'good' : 'muted'
+  const elapsed = formatElapsed(card.last_activity_at)
 
   return jsxs('button', {
     type: 'button',
@@ -242,7 +377,7 @@ function CardTile({ card, liveInfo, selected, onSelect }) {
           }),
           jsx('span', {
             className: 'shrink-0 text-[0.625rem] text-(--ui-text-quaternary)',
-            children: `W${card.wave}`
+            children: `W${card.wave}${elapsed ? ` · ${elapsed}` : ''}`
           })
         ]
       }),
@@ -251,7 +386,7 @@ function CardTile({ card, liveInfo, selected, onSelect }) {
         children: card.blocked_reason || card.last_rejection_reason || card.summary || card.goal
       }),
       jsxs('div', {
-        className: 'flex items-center justify-between gap-1.5 pt-0.5 text-[0.625rem]',
+        className: 'flex flex-wrap items-center justify-between gap-1 pt-0.5 text-[0.625rem]',
         children: [
           jsxs('div', {
             className: 'flex min-w-0 items-center gap-1.5',
@@ -261,19 +396,23 @@ function CardTile({ card, liveInfo, selected, onSelect }) {
                 className: 'truncate text-(--ui-text-tertiary)',
                 children: isLive && liveInfo.last_tool
                   ? `${liveInfo.last_tool} (#${liveInfo.tool_count || 0})`
-                  : isLive
-                    ? '运行中…'
-                    : card.status === 'interrupted'
-                      ? '进程中断（可恢复）'
-                      : roleInfo.label
+                  : isVerifying
+                    ? 'V 审查验证中…'
+                    : isLive
+                      ? '运行中…'
+                      : card.status === 'interrupted'
+                        ? '进程中断（可恢复）'
+                        : roleInfo.label
               })
             ]
           }),
-          card.rejections > 0 &&
-            jsx(Badge, {
-              variant: 'warn',
-              children: `打回 ${card.rejections}`
-            })
+          jsxs('div', {
+            className: 'flex items-center gap-1',
+            children: [
+              isStalled && jsx(Badge, { variant: 'destructive', children: 'STALLED' }),
+              card.rejections > 0 && jsx(Badge, { variant: 'warn', children: `打回 ${card.rejections}` })
+            ]
+          })
         ]
       })
     ]
@@ -284,14 +423,15 @@ function CardDetailDrawer({ ctx, runId, card, liveInfo, runtimeSid, onClose }) {
   const qc = useQueryClient()
   const [replyText, setReplyText] = useState('')
   const [steerText, setSteerText] = useState('')
+  const activeSubId = card.verifier_subagent_id || card.subagent_id
 
   const tailQuery = useQuery({
-    queryKey: [ID, 'tail', runtimeSid, card.subagent_id],
+    queryKey: [ID, 'tail', runtimeSid, activeSubId],
     queryFn: async () => {
-      if (!runtimeSid || !card.subagent_id) return { available: false, text: '' }
-      return host.request('subagent.tail', { session_id: runtimeSid, subagent_id: card.subagent_id }).catch(() => ({ available: false, text: '' }))
+      if (!runtimeSid || !activeSubId) return { available: false, text: '' }
+      return host.request('subagent.tail', { session_id: runtimeSid, subagent_id: activeSubId }).catch(() => ({ available: false, text: '' }))
     },
-    enabled: Boolean(runtimeSid && card.subagent_id),
+    enabled: Boolean(runtimeSid && activeSubId),
     refetchInterval: liveInfo ? 2500 : false,
     retry: 0
   })
@@ -314,7 +454,7 @@ function CardDetailDrawer({ ctx, runId, card, liveInfo, runtimeSid, onClose }) {
     mutationFn: text =>
       host.request('subagent.steer', {
         session_id: runtimeSid,
-        subagent_id: card.subagent_id,
+        subagent_id: activeSubId,
         text
       }),
     onSuccess: () => {
@@ -328,7 +468,7 @@ function CardDetailDrawer({ ctx, runId, card, liveInfo, runtimeSid, onClose }) {
     mutationFn: () =>
       host.request('subagent.interrupt', {
         session_id: runtimeSid,
-        subagent_id: card.subagent_id
+        subagent_id: activeSubId
       }),
     onSuccess: () => {
       haptic('tap')
@@ -482,6 +622,7 @@ function WarRoom({ ctx }) {
   useLiveSync(ctx)
   const qc = useQueryClient()
   const runtimeSid = useValue(host.state.focusedSessionId)
+  const storedSid = useValue(host.state.focusedStoredSessionId)
   const runsQuery = useRuns(ctx)
   const rolesQuery = useRoles(ctx)
   const runs = useMemo(() => (runsQuery.data && runsQuery.data.runs) || [], [runsQuery.data])
@@ -489,6 +630,9 @@ function WarRoom({ ctx }) {
   const [pickedRunId, setPickedRunId] = useState('')
   const [tab, setTab] = useState('kanban')
   const [selectedCardId, setSelectedCardId] = useState('')
+  const [showNewRun, setShowNewRun] = useState(false)
+  const [roleFilter, setRoleFilter] = useState('all')
+  const [waveFilter, setWaveFilter] = useState('all')
 
   const activeRunId = useMemo(() => {
     if (pickedRunId && runs.some(r => r.id === pickedRunId)) return pickedRunId
@@ -510,6 +654,27 @@ function WarRoom({ ctx }) {
   const run = detailQuery.data && detailQuery.data.run
   const cards = useMemo(() => (detailQuery.data && detailQuery.data.cards) || [], [detailQuery.data])
   const messages = useMemo(() => (detailQuery.data && detailQuery.data.messages) || [], [detailQuery.data])
+  const merges = useMemo(() => (detailQuery.data && detailQuery.data.merges) || [], [detailQuery.data])
+  const stalledSet = useMemo(
+    () => new Set((detailQuery.data && detailQuery.data.stalled_card_ids) || []),
+    [detailQuery.data]
+  )
+
+  const waveOptions = useMemo(() => {
+    const uniq = Array.from(new Set(cards.map(c => Number(c.wave)))).sort((a, b) => a - b)
+    return uniq
+  }, [cards])
+
+  const filteredCards = useMemo(
+    () =>
+      cards.filter(c => {
+        if (roleFilter !== 'all' && c.role !== roleFilter) return false
+        if (waveFilter !== 'all' && String(c.wave) !== waveFilter) return false
+        return true
+      }),
+    [cards, roleFilter, waveFilter]
+  )
+
   const selectedCard = useMemo(() => cards.find(c => c.id === selectedCardId) || null, [cards, selectedCardId])
 
   const modeMut = useMutation({
@@ -528,9 +693,21 @@ function WarRoom({ ctx }) {
     mutationFn: () => ctx.rest(`/runs/${encodeURIComponent(activeRunId)}/approve`, { method: 'POST', body: {} }),
     onSuccess: () => qc.invalidateQueries({ queryKey: [ID] })
   })
+  const retryMergeMut = useMutation({
+    mutationFn: mergeId =>
+      ctx.rest(`/runs/${encodeURIComponent(activeRunId)}/merges/${encodeURIComponent(String(mergeId))}/retry`, {
+        method: 'POST'
+      }),
+    onSuccess: () => {
+      haptic('tap')
+      qc.invalidateQueries({ queryKey: [ID] })
+    }
+  })
 
   const roles = (rolesQuery.data && rolesQuery.data.roles) || []
-  const activeCount = cards.filter(c => c.status === 'developing' || (c.role === 'verifier' && c.status === 'review')).length
+  const activeCount = cards.filter(
+    c => c.status === 'developing' || (c.status === 'review' && Boolean(c.verifier_subagent_id))
+  ).length
 
   return jsxs('div', {
     className: 'flex h-full min-h-0 flex-col bg-(--ui-bg-primary) text-(--ui-text-primary)',
@@ -542,15 +719,22 @@ function WarRoom({ ctx }) {
             className: 'flex min-w-0 items-center gap-2',
             children: [
               jsx('span', { className: 'text-xs font-semibold tracking-tight', children: 'Dev Swarm 战情室' }),
+              jsx(Button, {
+                size: 'xs',
+                variant: showNewRun ? 'secondary' : 'outline',
+                onClick: () => setShowNewRun(v => !v),
+                children: '+ 新建任务'
+              }),
               runs.length > 0 &&
                 jsxs(Select, {
                   value: activeRunId,
                   onValueChange: v => {
                     setPickedRunId(v)
                     setSelectedCardId('')
+                    setWaveFilter('all')
                   },
                   children: [
-                    jsx(SelectTrigger, { className: 'h-7 w-48 text-xs', children: jsx(SelectValue, { placeholder: '选择任务' }) }),
+                    jsx(SelectTrigger, { className: 'h-7 w-44 text-xs', children: jsx(SelectValue, { placeholder: '选择任务' }) }),
                     jsx(SelectContent, {
                       children: runs.map(r => jsx(SelectItem, { key: r.id, value: r.id, children: r.title }, r.id))
                     })
@@ -595,8 +779,18 @@ function WarRoom({ ctx }) {
             })
         ]
       }),
+      showNewRun &&
+        jsx(NewRunPanel, {
+          ctx,
+          storedSid,
+          onCreated: rid => {
+            setPickedRunId(rid)
+            setSelectedCardId('')
+          },
+          onClose: () => setShowNewRun(false)
+        }),
       jsxs('div', {
-        className: 'flex items-center justify-between border-b border-(--ui-stroke-secondary) px-3 py-1.5',
+        className: 'flex flex-wrap items-center justify-between gap-2 border-b border-(--ui-stroke-secondary) px-3 py-1.5',
         children: [
           jsx(Tabs, {
             value: tab,
@@ -605,15 +799,43 @@ function WarRoom({ ctx }) {
               className: 'h-7',
               children: [
                 jsx(TabsTrigger, { value: 'kanban', className: 'h-5 px-2.5 text-xs', children: `活看板 (${cards.length})` }),
+                jsx(TabsTrigger, { value: 'contract', className: 'h-5 px-2.5 text-xs', children: `契约与合并 (${merges.length})` }),
                 jsx(TabsTrigger, { value: 'feed', className: 'h-5 px-2.5 text-xs', children: `协作流 (${messages.length})` }),
                 jsx(TabsTrigger, { value: 'roles', className: 'h-5 px-2.5 text-xs', children: `角色与技能 (${roles.length || 5})` })
               ]
             })
           }),
-          run &&
-            jsx('span', {
-              className: 'text-[0.6875rem] text-(--ui-text-tertiary)',
-              children: `Wave ${run.current_wave}`
+          tab === 'kanban' &&
+            run &&
+            jsxs('div', {
+              className: 'flex flex-wrap items-center gap-1',
+              children: [
+                ['all', 'architect', 'researcher', 'frontend', 'backend', 'verifier'].map(r =>
+                  jsx(
+                    Button,
+                    {
+                      size: 'xs',
+                      variant: roleFilter === r ? 'secondary' : 'ghost',
+                      onClick: () => setRoleFilter(r),
+                      children: r === 'all' ? '全部角色' : ROLE_META[r].badge
+                    },
+                    r
+                  )
+                ),
+                waveOptions.length > 1 &&
+                  ['all', ...waveOptions.map(String)].map(w =>
+                    jsx(
+                      Button,
+                      {
+                        size: 'xs',
+                        variant: waveFilter === w ? 'secondary' : 'ghost',
+                        onClick: () => setWaveFilter(w),
+                        children: w === 'all' ? '全波次' : `W${w}`
+                      },
+                      `w-${w}`
+                    )
+                  )
+              ]
             })
         ]
       }),
@@ -626,13 +848,13 @@ function WarRoom({ ctx }) {
                   className: 'flex-1 p-6',
                   children: jsx(EmptyState, {
                     title: '还没有运行中的 Swarm 任务',
-                    description: '在左侧主控对话里描述研发目标，架构师生成契约并确认后，这里会实时亮起 5 列活看板。'
+                    description: '点击左上角【+ 新建任务】或在左侧输入 /swarm <目标>，架构师生成契约后这里会实时亮起 5 列活看板。'
                   })
                 })
               : jsx('div', {
                   className: 'flex min-h-0 flex-1 gap-2.5 overflow-x-auto p-3',
                   children: COLUMNS.map(col => {
-                    const colCards = cards.filter(c =>
+                    const colCards = filteredCards.filter(c =>
                       col.id === 'blocked' ? c.status === 'blocked' || c.status === 'interrupted' : c.status === col.id
                     )
                     return jsxs(
@@ -658,18 +880,20 @@ function WarRoom({ ctx }) {
                             children: jsxs('div', {
                               className: 'flex flex-col gap-2',
                               children: colCards.length
-                                ? colCards.map(card =>
-                                    jsx(
+                                ? colCards.map(card => {
+                                    const subKey = card.verifier_subagent_id || card.subagent_id
+                                    return jsx(
                                       CardTile,
                                       {
                                         card,
-                                        liveInfo: card.subagent_id ? liveBySubId[card.subagent_id] : null,
+                                        liveInfo: subKey ? liveBySubId[subKey] : null,
+                                        isStalled: stalledSet.has(card.id),
                                         selected: selectedCardId === card.id,
                                         onSelect: c => setSelectedCardId(c.id)
                                       },
                                       card.id
                                     )
-                                  )
+                                  })
                                 : [
                                     jsx(
                                       'div',
@@ -688,6 +912,94 @@ function WarRoom({ ctx }) {
                     )
                   })
                 })),
+          tab === 'contract' &&
+            jsx(ScrollArea, {
+              className: 'min-h-0 flex-1 p-3',
+              children: !run
+                ? jsx(EmptyState, { title: '未选择任务', description: '请先新建或选择一个 Swarm 任务查看锁定契约与合并队列。' })
+                : jsxs('div', {
+                    className: 'flex flex-col gap-4 text-xs',
+                    children: [
+                      jsxs('div', {
+                        className: 'flex flex-col gap-1.5',
+                        children: [
+                          jsx('div', { className: 'font-semibold', children: '已锁定接口契约与目录边界 (Wave 0)' }),
+                          jsx('pre', {
+                            className: 'max-h-64 overflow-auto rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) p-3 font-mono text-[0.6875rem] whitespace-pre-wrap',
+                            children: run.contract_md || '尚未锁定接口契约（等待架构师调用 devswarm_lock_contract）。'
+                          })
+                        ]
+                      }),
+                      jsxs('div', {
+                        className: 'flex flex-col gap-1.5',
+                        children: [
+                          jsx('div', { className: 'font-semibold', children: 'DoD 验收命令清单' }),
+                          run.dod_commands && run.dod_commands.length > 0
+                            ? jsxs('div', {
+                                className: 'flex flex-col gap-1',
+                                children: run.dod_commands.map((cmd, idx) =>
+                                  jsx(
+                                    'div',
+                                    {
+                                      className: 'rounded border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) px-2.5 py-1.5 font-mono text-[0.6875rem]',
+                                      children: cmd
+                                    },
+                                    idx
+                                  )
+                                )
+                              })
+                            : jsx('div', { className: 'text-(--ui-text-tertiary)', children: '未配置 DoD 命令行验收门禁。' })
+                        ]
+                      }),
+                      jsxs('div', {
+                        className: 'flex flex-col gap-1.5',
+                        children: [
+                          jsx('div', { className: 'font-semibold', children: `串行合并队列 (${merges.length})` }),
+                          merges.length === 0
+                            ? jsx('div', { className: 'text-(--ui-text-tertiary)', children: '暂无待合并分支（卡片通过审查后自动进入队列）。' })
+                            : jsxs('div', {
+                                className: 'flex flex-col gap-2',
+                                children: merges.map(mq => {
+                                  const mb = MERGE_BADGE[mq.status] || { label: mq.status, variant: 'muted' }
+                                  const canRetry = mq.status === 'conflict' || mq.status === 'failed'
+                                  return jsxs(
+                                    'div',
+                                    {
+                                      className: 'flex flex-col gap-1 rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) p-2.5',
+                                      children: [
+                                        jsxs('div', {
+                                          className: 'flex items-center justify-between gap-2',
+                                          children: [
+                                            jsxs('div', {
+                                              className: 'flex items-center gap-2',
+                                              children: [
+                                                jsx(Badge, { variant: mb.variant, children: mb.label }),
+                                                jsx('span', { className: 'font-mono text-[0.6875rem]', children: mq.branch })
+                                              ]
+                                            }),
+                                            canRetry &&
+                                              jsx(Button, {
+                                                size: 'xs',
+                                                variant: 'secondary',
+                                                disabled: retryMergeMut.isPending,
+                                                onClick: () => retryMergeMut.mutate(mq.id),
+                                                children: '重试合并'
+                                              })
+                                          ]
+                                        }),
+                                        mq.detail &&
+                                          jsx('div', { className: 'text-[0.6875rem] text-(--ui-text-tertiary)', children: mq.detail })
+                                      ]
+                                    },
+                                    mq.id
+                                  )
+                                })
+                              })
+                        ]
+                      })
+                    ]
+                  })
+            }),
           tab === 'feed' &&
             jsx(ScrollArea, {
               className: 'min-h-0 flex-1 p-3',
@@ -779,7 +1091,9 @@ function WarRoom({ ctx }) {
               ctx,
               runId: activeRunId,
               card: selectedCard,
-              liveInfo: selectedCard.subagent_id ? liveBySubId[selectedCard.subagent_id] : null,
+              liveInfo: (selectedCard.verifier_subagent_id || selectedCard.subagent_id)
+                ? liveBySubId[selectedCard.verifier_subagent_id || selectedCard.subagent_id]
+                : null,
               runtimeSid,
               onClose: () => setSelectedCardId('')
             })
@@ -819,7 +1133,7 @@ function SettingsOverview({ ctx }) {
       jsx('div', { className: 'text-sm font-semibold', children: 'Dev Swarm 运行配置与模型槽位' }),
       jsx('div', {
         className: 'text-(--ui-text-tertiary)',
-        children: '各角色模型可在【设置 → 模型 → Auxiliary】单独指定，或在插件配置里填写 default_provider / default_model（如 nous + deepseek/deepseek-v4.1-flash-1017）。'
+        children: '各角色模型可在【设置 → 模型 → Auxiliary】单独指定，或在插件配置里填写 default_provider / default_model。'
       }),
       jsx('div', {
         className: 'rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) p-3 font-mono text-[0.6875rem]',
