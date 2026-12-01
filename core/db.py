@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS cards (
     blocked_reason TEXT NOT NULL DEFAULT '',
     human_reply TEXT NOT NULL DEFAULT '',
     subagent_id TEXT NOT NULL DEFAULT '',
+    verifier_subagent_id TEXT NOT NULL DEFAULT '',
     child_session_id TEXT NOT NULL DEFAULT '',
     correlation_id TEXT NOT NULL DEFAULT '',
     worktree_branch TEXT NOT NULL DEFAULT '',
@@ -92,6 +93,7 @@ CREATE TABLE IF NOT EXISTS child_mappings (
     subagent_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
     card_id TEXT NOT NULL,
+    worker_role TEXT NOT NULL DEFAULT 'developer',
     child_session_id TEXT NOT NULL DEFAULT '',
     parent_session_id TEXT NOT NULL DEFAULT '',
     correlation_id TEXT NOT NULL DEFAULT '',
@@ -167,9 +169,19 @@ class SwarmDB:
                 self._conn = _open_connection(self._explicit_path)
             if not self._initialized:
                 self._conn.executescript(_SCHEMA_SQL)
+                self._migrate_columns(self._conn)
                 self._conn.commit()
                 self._initialized = True
             return self._conn
+
+    @staticmethod
+    def _migrate_columns(conn: sqlite3.Connection) -> None:
+        card_cols = {r[1] for r in conn.execute("PRAGMA table_info(cards)").fetchall()}
+        if "verifier_subagent_id" not in card_cols:
+            conn.execute("ALTER TABLE cards ADD COLUMN verifier_subagent_id TEXT NOT NULL DEFAULT ''")
+        map_cols = {r[1] for r in conn.execute("PRAGMA table_info(child_mappings)").fetchall()}
+        if "worker_role" not in map_cols:
+            conn.execute("ALTER TABLE child_mappings ADD COLUMN worker_role TEXT NOT NULL DEFAULT 'developer'")
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
@@ -292,17 +304,30 @@ class SwarmDB:
             row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         return self._hydrate_run(row) if row else None
 
-    def ensure_wave(self, run_id: str, wave: int, status: str = "running") -> None:
+    def ensure_wave(self, run_id: str, wave: int, status: str = "running", reset_claim: bool = False) -> None:
         now = time.time()
         with self.tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO waves (run_id, wave, status, advance_claimed, created_at, updated_at)
-                VALUES (?, ?, ?, 0, ?, ?)
-                ON CONFLICT(run_id, wave) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at
-                """,
-                (run_id, int(wave), status, now, now),
-            )
+            if reset_claim:
+                conn.execute(
+                    """
+                    INSERT INTO waves (run_id, wave, status, advance_claimed, created_at, updated_at)
+                    VALUES (?, ?, ?, 0, ?, ?)
+                    ON CONFLICT(run_id, wave) DO UPDATE SET
+                        status = excluded.status,
+                        advance_claimed = 0,
+                        updated_at = excluded.updated_at
+                    """,
+                    (run_id, int(wave), status, now, now),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO waves (run_id, wave, status, advance_claimed, created_at, updated_at)
+                    VALUES (?, ?, ?, 0, ?, ?)
+                    ON CONFLICT(run_id, wave) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at
+                    """,
+                    (run_id, int(wave), status, now, now),
+                )
 
     def try_claim_wave_advance(self, run_id: str, wave: int) -> bool:
         """Atomic CAS ensuring only ONE completion signal wakes the controller per wave."""
@@ -429,7 +454,73 @@ class SwarmDB:
         cards = self.list_cards(run_id, wave=wave)
         if not cards:
             return False
-        return all(c["status"] in ("done", "review", "blocked", "interrupted") for c in cards)
+        for c in cards:
+            if c["status"] == "developing":
+                return False
+            if c["status"] == "review" and str(c.get("verifier_subagent_id") or "").strip():
+                return False
+            if c["status"] not in ("done", "review", "blocked", "interrupted"):
+                return False
+        return True
+
+    def find_active_run_by_controller(self, session_id: str) -> Optional[dict[str, Any]]:
+        if not session_id:
+            return None
+        with self._lock:
+            row = (
+                self._get_conn()
+                .execute(
+                    """
+                    SELECT * FROM runs
+                    WHERE controller_session_key = ?
+                      AND phase IN ('planning', 'contract_locked', 'running', 'verifying')
+                    ORDER BY updated_at DESC LIMIT 1
+                    """,
+                    (session_id,),
+                )
+                .fetchone()
+            )
+        return self._hydrate_run(row) if row else None
+
+    def check_stalled_cards(
+        self,
+        run_id: str,
+        timeout_seconds: int,
+        *,
+        now: Optional[float] = None,
+        mark_blocked: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Detect cards stuck past *timeout_seconds* without activity."""
+        if timeout_seconds <= 0:
+            return []
+        current = float(now if now is not None else time.time())
+        stalled: list[dict[str, Any]] = []
+        for card in self.list_cards(run_id):
+            is_active_dev = card["status"] == "developing"
+            is_active_ver = card["status"] == "review" and bool(str(card.get("verifier_subagent_id") or "").strip())
+            if not (is_active_dev or is_active_ver):
+                continue
+            age = current - float(card.get("last_activity_at") or current)
+            if age > float(timeout_seconds):
+                if mark_blocked:
+                    reason = f"Watchdog timeout: no activity for {int(age)}s (limit {int(timeout_seconds)}s)."
+                    updated = self.update_card(
+                        card["id"],
+                        status="blocked",
+                        blocked_reason=reason,
+                        verifier_subagent_id="",
+                    )
+                    self.post_message(
+                        run_id=run_id,
+                        card_id=card["id"],
+                        author="monitor",
+                        kind="blocker",
+                        body=reason,
+                    )
+                    stalled.append(updated or card)
+                else:
+                    stalled.append(card)
+        return stalled
 
     # ── Board Messages ────────────────────────────────────────────────────
 
@@ -474,6 +565,7 @@ class SwarmDB:
         subagent_id: str,
         run_id: str,
         card_id: str,
+        worker_role: str = "developer",
         child_session_id: str = "",
         parent_session_id: str = "",
         correlation_id: str = "",
@@ -483,15 +575,16 @@ class SwarmDB:
             conn.execute(
                 """
                 INSERT INTO child_mappings (
-                    subagent_id, run_id, card_id, child_session_id,
+                    subagent_id, run_id, card_id, worker_role, child_session_id,
                     parent_session_id, correlation_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(subagent_id) DO UPDATE SET
+                    worker_role = COALESCE(NULLIF(excluded.worker_role, ''), child_mappings.worker_role),
                     child_session_id = CASE WHEN excluded.child_session_id != '' THEN excluded.child_session_id ELSE child_mappings.child_session_id END,
                     parent_session_id = CASE WHEN excluded.parent_session_id != '' THEN excluded.parent_session_id ELSE child_mappings.parent_session_id END,
                     correlation_id = CASE WHEN excluded.correlation_id != '' THEN excluded.correlation_id ELSE child_mappings.correlation_id END
                 """,
-                (subagent_id, run_id, card_id, child_session_id, parent_session_id, correlation_id, now),
+                (subagent_id, run_id, card_id, worker_role, child_session_id, parent_session_id, correlation_id, now),
             )
 
     def find_mapping_by_child_session(self, child_session_id: str) -> Optional[dict[str, Any]]:
@@ -520,7 +613,10 @@ class SwarmDB:
         with self._lock:
             conn = self._get_conn()
             if subagent_id:
-                row = conn.execute("SELECT * FROM cards WHERE subagent_id = ? LIMIT 1", (subagent_id,)).fetchone()
+                row = conn.execute(
+                    "SELECT * FROM cards WHERE subagent_id = ? OR verifier_subagent_id = ? LIMIT 1",
+                    (subagent_id, subagent_id),
+                ).fetchone()
                 if row:
                     return self._hydrate_card(row)
             if child_goal:
@@ -581,6 +677,16 @@ class SwarmDB:
                 (status, detail, now, int(merge_id)),
             )
 
+    def retry_merge(self, merge_id: int) -> Optional[dict[str, Any]]:
+        now = time.time()
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE merge_queue SET status = 'queued', detail = '', updated_at = ? WHERE id = ?",
+                (now, int(merge_id)),
+            )
+            row = conn.execute("SELECT * FROM merge_queue WHERE id = ?", (int(merge_id),)).fetchone()
+        return dict(row) if row else None
+
     def list_merge_queue(self, run_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = (
@@ -600,7 +706,7 @@ class SwarmDB:
             if not stale:
                 return 0
             conn.execute(
-                "UPDATE cards SET status = 'interrupted', updated_at = ? WHERE status IN ('developing', 'review')",
+                "UPDATE cards SET status = 'interrupted', verifier_subagent_id = '', updated_at = ? WHERE status IN ('developing', 'review')",
                 (now,),
             )
             affected_runs = {r["run_id"] for r in stale}

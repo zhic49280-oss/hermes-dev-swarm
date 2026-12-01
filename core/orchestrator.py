@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import subprocess
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from .db import SwarmDB
@@ -131,6 +133,113 @@ class DevSwarmOrchestrator:
         if provider.lower() == "auto":
             provider = ""
         return (provider or None), (model or None)
+
+    def _launch_card_worker(
+        self,
+        run: dict[str, Any],
+        card: dict[str, Any],
+        *,
+        worker_role: str,
+        stage: str,
+        goal_override: str = "",
+        parent_enabled: Any = None,
+    ) -> dict[str, Any]:
+        from agent.subagent_lifecycle import SubagentLaunchRequest
+
+        is_verifier = worker_role == "verifier"
+        context_role = "verifier" if is_verifier else card["role"]
+        attempt = int(card.get("attempt") or 0) + (0 if is_verifier else 1)
+        rej_round = int(card.get("rejections") or 0) + 1
+        correlation_id = (
+            f"{run['id']}:w{card['wave']}:{card['id']}:a{max(1, attempt)}:v{rej_round}"
+            if is_verifier
+            else f"{run['id']}:w{card['wave']}:{card['id']}:a{attempt}"
+        )
+
+        card_for_ctx = {**card, "attempt": max(1, attempt)}
+        if goal_override:
+            card_for_ctx["goal"] = goal_override
+        worker_context = build_worker_context(
+            role=context_role,
+            stage=stage,
+            ui_mode=card["ui_mode"],
+            card=card_for_ctx,
+            contract_md=run["contract_md"],
+            repo_path=run["repo_path"],
+        )
+        allowed = resolve_allowed_toolsets(context_role, parent_enabled)
+        provider, model = self._resolve_role_route(context_role)
+        goal_text = goal_override or card["goal"]
+
+        req = SubagentLaunchRequest(
+            goal=f"[card:{card['id']}] {goal_text}",
+            context=worker_context,
+            role="leaf",
+            model=model,
+            provider=provider,
+            allowed_toolsets=allowed if allowed else None,
+            correlation_id=correlation_id,
+            metadata={
+                "run_id": run["id"],
+                "card_id": card["id"],
+                "swarm_role": context_role,
+                "worker_role": worker_role,
+                "wave": card["wave"],
+                "stage": stage,
+                "ui_mode": card["ui_mode"],
+            },
+        )
+        service = self.ctx.subagent_lifecycle
+        handle = service.launch(req)
+
+        if is_verifier:
+            self.db.update_card(
+                card["id"],
+                status="review",
+                verifier_subagent_id=handle.subagent_id,
+                correlation_id=correlation_id,
+                handle=handle.to_dict(),
+            )
+        else:
+            branch = deterministic_branch_candidates(handle.subagent_id)[0]
+            next_status = "review" if card["role"] == "verifier" else "developing"
+            self.db.update_card(
+                card["id"],
+                status=next_status,
+                attempt=attempt,
+                subagent_id=handle.subagent_id,
+                verifier_subagent_id="",
+                correlation_id=correlation_id,
+                handle=handle.to_dict(),
+                worktree_branch=branch,
+            )
+
+        self.db.record_child_mapping(
+            subagent_id=handle.subagent_id,
+            run_id=run["id"],
+            card_id=card["id"],
+            worker_role=worker_role,
+            parent_session_id=str(handle.parent_session_id or ""),
+            correlation_id=correlation_id,
+        )
+        self.db.ensure_wave(
+            run["id"],
+            card["wave"],
+            status="verifying" if is_verifier else "running",
+            reset_claim=True,
+        )
+        badge = BUILT_IN_ROLES[context_role].badge
+        self.db.post_message(
+            run_id=run["id"],
+            card_id=card["id"],
+            author=context_role,
+            kind="assignment",
+            body=(
+                f"Dispatched `[{badge}]` {worker_role} on `{card['title']}` "
+                f"(attempt {max(1, attempt)}, subagent `{handle.subagent_id}`)."
+            ),
+        )
+        return {"card_id": card["id"], "subagent_id": handle.subagent_id, "correlation_id": correlation_id, "worker_role": worker_role}
 
     def _resolve_session_cwd(self) -> str:
         if self.ctx is not None:
@@ -317,79 +426,28 @@ class DevSwarmOrchestrator:
         if self.ctx is None or not hasattr(self.ctx, "subagent_lifecycle"):
             return _json_out({"ok": False, "error": "Active PluginContext.subagent_lifecycle is required to dispatch workers."})
 
-        from agent.subagent_lifecycle import SubagentLaunchRequest
-
-        service = self.ctx.subagent_lifecycle
         parent_agent = kwargs.get("parent_agent")
         parent_enabled = getattr(parent_agent, "enabled_toolsets", None) if parent_agent is not None else None
 
         max_workers = min(8, max(1, int(run["max_concurrent_workers"])))
         to_launch = ready[:max_workers]
-        self.db.ensure_wave(run_id, wave, status="running")
+        self.db.ensure_wave(run_id, wave, status="running", reset_claim=True)
         self.db.update_run(run_id, current_wave=wave, phase="running")
 
         launched: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
 
         for card in to_launch:
-            attempt = int(card.get("attempt") or 0) + 1
-            correlation_id = f"{run_id}:w{wave}:{card['id']}:a{attempt}"
-            worker_context = build_worker_context(
-                role=card["role"],
-                stage=card["stage"],
-                ui_mode=card["ui_mode"],
-                card={**card, "attempt": attempt},
-                contract_md=run["contract_md"],
-                repo_path=run["repo_path"],
-            )
-            allowed = resolve_allowed_toolsets(card["role"], parent_enabled)
-            provider, model = self._resolve_role_route(card["role"])
-
-            req = SubagentLaunchRequest(
-                goal=f"[card:{card['id']}] {card['goal']}",
-                context=worker_context,
-                role="leaf",
-                model=model,
-                provider=provider,
-                allowed_toolsets=allowed if allowed else None,
-                correlation_id=correlation_id,
-                metadata={
-                    "run_id": run_id,
-                    "card_id": card["id"],
-                    "swarm_role": card["role"],
-                    "wave": wave,
-                    "stage": card["stage"],
-                    "ui_mode": card["ui_mode"],
-                },
-            )
             try:
-                handle = service.launch(req)
-                branch = deterministic_branch_candidates(handle.subagent_id)[0]
-                next_status = "review" if card["role"] == "verifier" else "developing"
-                self.db.update_card(
-                    card["id"],
-                    status=next_status,
-                    attempt=attempt,
-                    subagent_id=handle.subagent_id,
-                    correlation_id=correlation_id,
-                    handle=handle.to_dict(),
-                    worktree_branch=branch,
+                worker_role = "verifier" if card["role"] == "verifier" else "developer"
+                info = self._launch_card_worker(
+                    run,
+                    card,
+                    worker_role=worker_role,
+                    stage=card["stage"],
+                    parent_enabled=parent_enabled,
                 )
-                self.db.record_child_mapping(
-                    subagent_id=handle.subagent_id,
-                    run_id=run_id,
-                    card_id=card["id"],
-                    parent_session_id=str(handle.parent_session_id or ""),
-                    correlation_id=correlation_id,
-                )
-                self.db.post_message(
-                    run_id=run_id,
-                    card_id=card["id"],
-                    author=card["role"],
-                    kind="assignment",
-                    body=f"Dispatched `[{BUILT_IN_ROLES[card['role']].badge}] {card['title']}` (attempt {attempt}, subagent `{handle.subagent_id}`).",
-                )
-                launched.append({"card_id": card["id"], "subagent_id": handle.subagent_id, "correlation_id": correlation_id})
+                launched.append(info)
             except Exception as exc:
                 self.db.update_card(card["id"], status="blocked", blocked_reason=str(exc))
                 self.db.post_message(run_id=run_id, card_id=card["id"], author="monitor", kind="blocker", body=f"Launch failed: {exc}")
@@ -405,14 +463,52 @@ class DevSwarmOrchestrator:
         if not run:
             return _json_out({"ok": False, "error": f"Run not found: {run_id!r}"})
 
-        all_cards = self.db.list_cards(run_id)
-        blocked = [c for c in all_cards if c["status"] in ("blocked", "interrupted")]
-        in_flight = [c for c in all_cards if c["status"] == "developing"]
-        pending_review = [c for c in all_cards if c["status"] == "review" and c["role"] != "verifier"]
+        cfg, _ = self._config_loader()
+        stalled = self.db.check_stalled_cards(
+            run_id,
+            int(cfg.get("watchdog_timeout_seconds") or 180),
+            mark_blocked=True,
+        )
 
-        # Process any queued merges safely if requested
+        # 1. Auto-dispatch adversarial verifier for cards in `review` awaiting verification
+        all_cards = self.db.list_cards(run_id)
+        needs_verifier = [
+            c
+            for c in all_cards
+            if c["status"] == "review" and not str(c.get("verifier_subagent_id") or "").strip()
+        ]
+        launched_verifiers: list[dict[str, Any]] = []
+        if needs_verifier and self.ctx is not None and hasattr(self.ctx, "subagent_lifecycle"):
+            parent_agent = kwargs.get("parent_agent")
+            parent_enabled = getattr(parent_agent, "enabled_toolsets", None) if parent_agent is not None else None
+            max_workers = min(8, max(1, int(run["max_concurrent_workers"])))
+            for card in needs_verifier[:max_workers]:
+                branch = card.get("worktree_branch") or "HEAD"
+                ver_stage = "ui" if card["role"] == "frontend" else "verify"
+                ver_goal = (
+                    f"Adversarial verification for card `{card['title']}` (role={card['role']}, branch=`{branch}`). "
+                    f"Inspect `git diff {run['base_branch']}...{branch}` (when branch exists), check locked contract "
+                    f"compliance and ownership `{', '.join(card.get('ownership') or [])}`, and run real tests. "
+                    "End your final reply with `VERDICT: APPROVE` or `VERDICT: REJECT: <concrete evidence>`."
+                )
+                try:
+                    info = self._launch_card_worker(
+                        run,
+                        card,
+                        worker_role="verifier",
+                        stage=ver_stage,
+                        goal_override=ver_goal,
+                        parent_enabled=parent_enabled,
+                    )
+                    launched_verifiers.append(info)
+                except Exception as exc:
+                    self.db.update_card(card["id"], status="blocked", blocked_reason=f"Verifier launch failed: {exc}")
+                    self.db.post_message(run_id=run_id, card_id=card["id"], author="monitor", kind="blocker", body=f"Verifier launch failed: {exc}")
+
+        # 2. Process queued serial merges automatically when a git repo_path exists
         merge_results = []
-        if params.get("run_merges") and run["repo_path"]:
+        should_merge = params.get("run_merges", True)
+        if should_merge and run["repo_path"] and (Path(run["repo_path"]) / ".git").exists():
             for mq in self.db.list_merge_queue(run_id):
                 if mq["status"] != "queued":
                     continue
@@ -425,29 +521,79 @@ class DevSwarmOrchestrator:
                 )
                 self.db.update_merge_status(mq["id"], res["status"], res["detail"])
                 merge_results.append({"card_id": mq["card_id"], **res})
+                if not res["ok"]:
+                    self.db.update_card(mq["card_id"], status="blocked", blocked_reason=res["detail"])
+                    self.db.post_message(run_id=run_id, card_id=mq["card_id"], author="monitor", kind="blocker", body=res["detail"])
 
+        all_cards = self.db.list_cards(run_id)
+        blocked = [c for c in all_cards if c["status"] in ("blocked", "interrupted")]
+        in_flight = [
+            c
+            for c in all_cards
+            if c["status"] == "developing" or (c["status"] == "review" and str(c.get("verifier_subagent_id") or "").strip())
+        ]
+        pending_review = [
+            c
+            for c in all_cards
+            if c["status"] == "review" and not str(c.get("verifier_subagent_id") or "").strip()
+        ]
         ready_next = [c for c in all_cards if c["status"] == "contract"]
-        if ready_next and not blocked:
+
+        if ready_next and not blocked and not in_flight and not pending_review:
             next_wave = int(params.get("next_wave") or min(c["wave"] for c in ready_next))
             return self.tool_dispatch_wave({"run_id": run_id, "wave": next_wave}, **kwargs)
 
-        if bool(params.get("final_dod_passed")) and not blocked and not in_flight and not pending_review:
+        # 3. Check DoD completion when all cards are done
+        all_done = bool(all_cards) and all(c["status"] == "done" for c in all_cards)
+        dod_ok = bool(params.get("final_dod_passed"))
+        if all_done and not dod_ok and run["mode"] == "goal" and run["dod_commands"] and run["repo_path"]:
+            dod_ok = self._run_dod_commands(run["repo_path"], run["dod_commands"], run_id)
+
+        if all_done and dod_ok and not blocked and not in_flight and not pending_review:
             updated = self.db.update_run(run_id, phase="completed")
             self.db.post_message(run_id=run_id, author="architect", kind="verdict", body="All waves and DoD checks passed. Run completed.")
             self._emit_update(run_id, "run.completed")
-            return _json_out({"ok": True, "run": updated, "merges": merge_results})
+            return _json_out(
+                {
+                    "ok": True,
+                    "run": updated,
+                    "launched_verifiers": launched_verifiers,
+                    "merges": merge_results,
+                    "stalled_cards": [c["id"] for c in stalled],
+                }
+            )
 
+        self._emit_update(run_id, "run.advanced")
         return _json_out(
             {
                 "ok": True,
-                "run": run,
+                "run": self.db.get_run(run_id),
+                "launched_verifiers": launched_verifiers,
                 "pending_review_cards": [c["id"] for c in pending_review],
                 "blocked_cards": [c["id"] for c in blocked],
                 "in_flight_cards": [c["id"] for c in in_flight],
                 "ready_cards": [c["id"] for c in ready_next],
+                "stalled_cards": [c["id"] for c in stalled],
                 "merges": merge_results,
             }
         )
+
+    def _run_dod_commands(self, repo_path: str, commands: list[str], run_id: str) -> bool:
+        for cmd in commands:
+            try:
+                res = subprocess.run(cmd, cwd=repo_path, shell=True, capture_output=True, text=True, timeout=300)
+                if res.returncode != 0:
+                    self.db.post_message(
+                        run_id=run_id,
+                        author="verifier",
+                        kind="blocker",
+                        body=f"DoD command failed (`{cmd}`): {(res.stderr or res.stdout)[-800:]}",
+                    )
+                    return False
+            except Exception as exc:
+                self.db.post_message(run_id=run_id, author="verifier", kind="blocker", body=f"DoD command error (`{cmd}`): {exc}")
+                return False
+        return True
 
     def tool_card_update(self, args: Any = None, **kwargs: Any) -> str:
         params = _parse_args(args, kwargs)
@@ -529,12 +675,13 @@ class DevSwarmOrchestrator:
         if not card:
             return
 
-        effective_sub_id = subagent_id or card.get("subagent_id") or ""
+        effective_sub_id = subagent_id or card.get("verifier_subagent_id") or card.get("subagent_id") or ""
         if effective_sub_id:
             self.db.record_child_mapping(
                 subagent_id=effective_sub_id,
                 run_id=card["run_id"],
                 card_id=card["id"],
+                worker_role="",
                 child_session_id=child_session_id,
                 parent_session_id=parent_session_id,
                 correlation_id=card.get("correlation_id") or "",
@@ -556,12 +703,13 @@ class DevSwarmOrchestrator:
         if not card or not run:
             return
 
+        is_verifier_run = mapping.get("worker_role") == "verifier" or card["role"] == "verifier"
         is_blocked_text = "BLOCKED:" in child_summary
         if is_blocked_text or child_status not in ("completed", "ok", "succeeded", ""):
             reason = child_summary or f"Subagent ended with status={child_status or 'unknown'}"
-            self.db.update_card(card["id"], status="blocked", blocked_reason=reason, summary=child_summary)
-            self.db.post_message(run_id=run["id"], card_id=card["id"], author=card["role"], kind="blocker", body=reason)
-        elif card["role"] == "verifier" and _REJECT_RE.search(child_summary):
+            self.db.update_card(card["id"], status="blocked", blocked_reason=reason, verifier_subagent_id="", summary=child_summary)
+            self.db.post_message(run_id=run["id"], card_id=card["id"], author="verifier" if is_verifier_run else card["role"], kind="blocker", body=reason)
+        elif is_verifier_run and _REJECT_RE.search(child_summary):
             new_rej = int(card.get("rejections") or 0) + 1
             hit_cap, cap_msg = check_rejection_limit(new_rej, run["max_card_rejections"])
             self.db.update_card(
@@ -569,6 +717,7 @@ class DevSwarmOrchestrator:
                 status="blocked" if hit_cap else "contract",
                 stage="rejection",
                 rejections=new_rej,
+                verifier_subagent_id="",
                 last_rejection_reason=child_summary,
                 blocked_reason=cap_msg if hit_cap else "",
                 summary=child_summary,
@@ -580,8 +729,8 @@ class DevSwarmOrchestrator:
                 kind="blocker" if hit_cap else "verdict",
                 body=cap_msg if hit_cap else child_summary,
             )
-        elif card["role"] in ("frontend", "backend"):
-            self.db.update_card(card["id"], status="review", summary=child_summary)
+        elif not is_verifier_run and card["role"] in ("frontend", "backend"):
+            self.db.update_card(card["id"], status="review", verifier_subagent_id="", summary=child_summary)
             self.db.post_message(
                 run_id=run["id"],
                 card_id=card["id"],
@@ -590,14 +739,14 @@ class DevSwarmOrchestrator:
                 body=f"Ready for adversarial review: {child_summary[:400]}",
             )
         else:
-            self.db.update_card(card["id"], status="done", summary=child_summary)
+            self.db.update_card(card["id"], status="done", verifier_subagent_id="", summary=child_summary)
             if card.get("worktree_branch"):
                 self.db.enqueue_merge(run["id"], card["id"], card["worktree_branch"])
             self.db.post_message(
                 run_id=run["id"],
                 card_id=card["id"],
-                author=card["role"],
-                kind="verdict" if card["role"] == "verifier" else "progress",
+                author="verifier" if is_verifier_run else card["role"],
+                kind="verdict" if is_verifier_run else "progress",
                 body=child_summary[:500] or "Completed.",
             )
 
@@ -625,8 +774,13 @@ class DevSwarmOrchestrator:
         if not session_id:
             return
         mapping = self.db.find_mapping_by_child_session(session_id)
-        if not mapping:
-            return
+        if mapping:
+            run_id, card_id = mapping["run_id"], mapping["card_id"]
+        else:
+            ctrl_run = self.db.find_active_run_by_controller(session_id)
+            if not ctrl_run:
+                return
+            run_id, card_id = ctrl_run["id"], ""
 
         usage = kwargs.get("usage") if isinstance(kwargs.get("usage"), Mapping) else {}
         model = str(kwargs.get("response_model") or kwargs.get("model") or "")
@@ -634,20 +788,20 @@ class DevSwarmOrchestrator:
         out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
         cost = estimate_tokens_cost_usd(model, in_tok, out_tok, usage=usage)
         total = self.db.add_cost_entry(
-            run_id=mapping["run_id"],
-            card_id=mapping["card_id"],
+            run_id=run_id,
+            card_id=card_id,
             session_id=session_id,
             model=model,
             input_tokens=in_tok,
             output_tokens=out_tok,
             cost_usd=cost,
         )
-        run = self.db.get_run(mapping["run_id"])
+        run = self.db.get_run(run_id)
         if run:
             over, msg = check_cost_budget(total, run["max_run_cost_usd"])
             if over and run["phase"] != "paused":
                 self.db.update_run(run["id"], phase="paused")
-                self.db.post_message(run_id=run["id"], card_id=mapping["card_id"], author="monitor", kind="blocker", body=msg)
+                self.db.post_message(run_id=run["id"], card_id=card_id, author="monitor", kind="blocker", body=msg)
                 self._emit_update(run["id"], "budget.paused")
 
     def hook_pre_tool_call(self, **kwargs: Any) -> Optional[dict[str, str]]:
@@ -679,3 +833,75 @@ class DevSwarmOrchestrator:
             self._emit_update(mapping["run_id"], "tool.blocked", {"card_id": mapping["card_id"]})
 
         return {"action": "block", "message": reason}
+
+    def handle_slash_command(self, raw_args: str = "", **kwargs: Any) -> str:
+        """Handle ``/swarm ...`` commands in Hermes Desktop, TUI, and CLI."""
+        text = str(raw_args or "").strip()
+        if not text or text.lower() in ("help", "?"):
+            return (
+                "Dev Swarm commands:\n"
+                "- `/swarm <objective>` — start a run in collaborative mode\n"
+                "- `/swarm goal <objective>` — start a run in autonomous Goal Mode\n"
+                "- `/swarm status [run_id]` — show current runs and card counts\n"
+                "- `/swarm approve [run_id]` — approve the latest pending plan\n"
+                "- `/swarm pause [run_id]` / `/swarm resume [run_id]`"
+            )
+
+        parts = text.split(None, 1)
+        cmd = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if cmd == "status":
+            runs = [self.db.get_run(rest)] if rest else self.db.list_runs(limit=5)
+            runs = [r for r in runs if r]
+            if not runs:
+                return "No Dev Swarm runs found."
+            lines = []
+            for r in runs:
+                cards = self.db.list_cards(r["id"])
+                lines.append(
+                    f"- `{r['id']}` **{r['title']}** [{r['mode']}/{r['phase']}] "
+                    f"cards={len(cards)} cost=${r['estimated_cost_usd']:.3f}"
+                )
+            return "\n".join(lines)
+
+        if cmd in ("approve", "pause", "resume"):
+            target_id = rest or (self.db.list_runs(limit=1)[0]["id"] if self.db.list_runs(limit=1) else "")
+            if not target_id:
+                return "No run found."
+            if cmd == "approve":
+                res = json.loads(self.tool_approve_run({"run_id": target_id}))
+                return f"Approved `{target_id}`." if res.get("ok") else str(res.get("error"))
+            if cmd == "pause":
+                self.db.update_run(target_id, phase="paused")
+                self._emit_update(target_id, "run.paused")
+                return f"Paused `{target_id}`."
+            requeued = sum(
+                1
+                for c in self.db.list_cards(target_id)
+                if c["status"] == "interrupted" and self.db.update_card(c["id"], status="contract", blocked_reason="")
+            )
+            self.db.update_run(target_id, phase="running")
+            self._emit_update(target_id, "run.resumed")
+            return f"Resumed `{target_id}` ({requeued} interrupted card(s) re-queued)."
+
+        mode = "goal" if cmd == "goal" and rest else "collab"
+        objective = rest if mode == "goal" else text
+        session_key = str(kwargs.get("session_key") or kwargs.get("session_id") or "").strip()
+        created = json.loads(
+            self.tool_init_run(
+                {
+                    "title": objective[:64],
+                    "goal": objective,
+                    "mode": mode,
+                    "controller_session_key": session_key,
+                }
+            )
+        )
+        if not created.get("ok"):
+            return f"Failed to initialize swarm: {created.get('error')}"
+        rid = created["run"]["id"]
+        return (
+            f"Initialized Dev Swarm run `{rid}` ({mode} mode).\n"
+            f"Next: ask the Architect to run Wave 0 recon / `devswarm_lock_contract(run_id='{rid}', ...)`."
+        )

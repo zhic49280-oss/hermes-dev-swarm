@@ -154,3 +154,9 @@ def register(ctx) -> None:
     ctx.register_hook("subagent_stop", orch.hook_subagent_stop)
     ctx.register_hook("post_api_request", orch.hook_post_api_request)
     ctx.register_hook("pre_tool_call", orch.hook_pre_tool_call)
+    ctx.register_command(
+        "swarm",
+        orch.handle_slash_command,
+        description="Start or control Dev Swarm multi-agent development runs",
+        args_hint="<goal|status|approve|pause|resume|objective>",
+    )
