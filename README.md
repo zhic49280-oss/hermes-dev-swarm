@@ -6,20 +6,16 @@
 
 ## 核心特性
 
-1. **左对话 · 右战情室（原生 Hermes Desktop 体验）**
-   - 左侧继续使用 Hermes 原生对话作为**架构师 / 主控大脑**入口，并在对话流内直接渲染交互式《方案确认卡》（`post_card` + `TRANSCRIPT_DIRECTIVE_AREA`）。
-   - 右侧停靠原生战情室 Pane（`62%`）：
+1. **原生对话发起 · 独立战情室追踪（支持传图与多轮对齐）**
+   - 在原生对话（支持粘贴图片/发文件/多轮探讨）或 Telegram 机器人里输入 `/swarm <目标>`（协作模式）或 `/swarm goal <目标>`（目标模式），对话流内直接渲染交互式《方案确认卡》。
+   - 左侧栏 **Dev Swarm** 打开干净的独立战情室工作区：
      - **5 列活看板**：`待契约 / 就绪` → `开发中` → `审查测试`（同卡流转与打回，不拆散复审卡）→ `受阻 / 中断` → `已完成`。
-     - 结合 Gateway `subagent.list` / `subagent.tail` / `subagent.steer` / `subagent.interrupt` RPC，实时显示运行中的工具、日志轨迹与插话纠偏。
-     - **本地 + Hermes Cloud 双兼容同步**：通过 `ctx.onEvent('plugin.dev-swarm.updated')` 事件广播 + 4s React Query 轮询兜底，在本地网关与 Hermes Cloud（OAuth Remote）下都能稳定刷新。
+     - **契约与合并**：实时查看锁定契约、DoD 验收清单和串行合并队列状态。
+     - **协作流 & 角色与技能**：追踪成员协作留痕、模型分配与能力配置。
+     - **本地 + 远程/Telegram 兼容**：通过 Gateway 事件广播 + 4s 轮询驱动桌面端，同时 `/swarm`、7 个编排工具与 4 个钩子全部在 Gateway 运行，远程装好插件后也能直接用 Telegram 机器人操作。
 2. **零档案依赖 · 5 角色与 0 全局技能继承**
    - 内置 5 个角色：`[A] architect`、`[R] researcher`、`[F] frontend`、`[B] backend`、`[V] verifier`。
-   - 子代理通过 `ctx.subagent_lifecycle` 排除 `"skills"` 工具集，彻底隔离默认档案的全局技能包袱；改由 `core/skill_loader.py` 按 `(role, stage, ui_mode)` 从私有 `role_skills/` 精准注入 1–2 个技能并严格控制在 `26,000` 字符以内：
-     - `architect`：`writing-plans` + 契约/波次规则
-     - `researcher`：`repo-recon`（只读拓扑与依赖摸底）
-     - `frontend`：`ui_mode=app` 加载 `frontend-design`，`ui_mode=prototype` 加载 `claude-design`，被打回切换 `systematic-debugging` + `receiving-code-review`
-     - `backend`：开发加载 `test-driven-development`，被打回切换 `systematic-debugging` + `receiving-code-review`
-     - `verifier`：必载 `verification-before-completion`；前端/全栈附加 `dogfood` 实测
+   - 子代理通过 `ctx.subagent_lifecycle` 排除 `"skills"` 工具集，彻底隔离默认档案的全局技能包袱；改由 `core/skill_loader.py` 按 `(role, stage, ui_mode)` 从私有 `role_skills/` 精准注入 1–2 个技能并严格控制在 `26,000` 字符以内。
 3. **目标模式（Goal Mode）与 4 道硬熔断**
    - 上一波子代理结束时，`subagent_stop` 钩子以原子 CAS（`try_claim_wave_advance`）防重复并调用 `ctx.inject_message` 自动唤醒主控进入下一波。
    - 内置熔断：`max_card_rejections`（单卡打回上限转受阻）、`max_run_cost_usd`（按 `post_api_request` token 累计自动暂停）、`pre_tool_call` 高危破坏性命令硬拦截（强推 `git push --force`、根目录递归删除、`DROP DATABASE`、`git reset --hard`）、启动自动对账将残留运行卡标为 `interrupted` 供一键恢复。
@@ -28,13 +24,13 @@
 
 ## 快速使用与 `/swarm` 命令
 
-1. **在左侧原生对话中直接调用**：
-   - `/swarm <目标>`：以**协作模式**新建任务，生成方案并弹出交互式确认卡。
+1. **在原生对话或 Telegram 里直接发起**：
+   - `/swarm <目标>`：以**协作模式**新建任务，正常对话讨论需求（可发图/贴报错），生成方案并弹出交互式确认卡。
    - `/swarm goal <目标>`：以**目标模式**新建任务，自动走完 Wave 0 侦察 → 契约锁定 → 并行开发 → 自动审查 → 串行合并队列 → DoD 验收。
    - `/swarm status` / `/swarm approve` / `/swarm pause` / `/swarm resume`
-2. **在右侧战情室中可视化操作**：
-   - 点击左上角 **`+ 新建任务`** 直接填写目标、模式、仓库路径和 DoD 验收命令并下发给主控；
-   - 切换 **活看板**（含波次/角色筛选、实时工具、STALLED 超时告警）、**契约与合并**（查看锁定契约、DoD 命令与串行合并队列状态/重试合并）、**协作流**、**角色与技能** 4 个视图。
+2. **在左侧栏 `Dev Swarm` 战情室中查看进度**：
+   - 顶栏点 **`+ 对话发起协作`** 或 **`+ 目标模式对话`** 直接跳回正常聊天框（支持贴图/传文件），也可以点 **`打开主控对话`** 回到对应会话；
+   - 切换 **活看板**（波次/角色筛选、实时工具、STALLED 超时告警）、**契约与合并**、**协作流**、**角色与技能** 4 个视图。
 
 ---
 
@@ -65,7 +61,7 @@ ln -s /path/to/hermes-dev-swarm/desktop "${HERMES_HOME:-$HOME/.hermes}/desktop-p
 1. **Python 后端开关**：运行 `hermes plugins enable dev-swarm`，并在 `$HERMES_HOME/config.yaml` 中补入下方 `plugins.entries` / `delegation` 配置；
 2. **Desktop 前端开关**：打开 Hermes Desktop → 左侧栏 **技能与工具 → 插件**（英文界面为 **Capabilities → Plugins**），打开 **Dev Swarm** 开关（或按 `Ctrl+K / ⌘K → Reload desktop plugins`）。
 
-### 3. 推荐的 `config.yaml` 配置（使用 `nous` + `deepseek/deepseek-v4.1-flash-1017`）
+### 3. 推荐的 `config.yaml` 配置（默认跟随你的主模型，无需硬编码模型）
 
 ```yaml
 plugins:
@@ -76,37 +72,13 @@ plugins:
       allow_gateway_injection: true          # 允许目标模式 subagent_stop 后自动唤醒主控
       granted_capabilities:
         - conversation.cards                 # 允许在主控对话内弹出交互式方案确认卡
-      config:
-        default_mode: "collab"               # 新建任务默认协作模式；也可切为 "goal"
-        max_concurrent_workers: 6            # 每波并发上限（Hermes 进程池上限为 8）
-        max_card_rejections: 4               # 单卡最大打回次数熔断
-        max_run_cost_usd: 5.0                # 单次 Run 费用熔断（USD）
-        block_destructive_commands: true     # 拦截高危破坏性命令
-        default_provider: "nous"
-        default_model: "deepseek/deepseek-v4.1-flash-1017"
 
 delegation:
   worktree_isolation: true                   # 每个子代理独立 git worktree 隔离
   inherit_mcp_toolsets: false                # 防止无关 MCP schema 泄漏给叶子工人
-
-# 可选：在桌面端【设置 → 模型 → Auxiliary】也可单独调整以下 5 个角色槽位
-auxiliary:
-  dev_swarm_architect:
-    provider: nous
-    model: deepseek/deepseek-v4.1-flash-1017
-  dev_swarm_researcher:
-    provider: nous
-    model: deepseek/deepseek-v4.1-flash-1017
-  dev_swarm_frontend:
-    provider: nous
-    model: deepseek/deepseek-v4.1-flash-1017
-  dev_swarm_backend:
-    provider: nous
-    model: deepseek/deepseek-v4.1-flash-1017
-  dev_swarm_verifier:
-    provider: nous
-    model: deepseek/deepseek-v4.1-flash-1017
 ```
+
+默认情况下，5 个角色全部在【设置 → 模型】里跟随你的主模型；如果你想给某个角色单独换模型（例如架构师用强推理模型、侦察员用快模型），直接在 Hermes Desktop **设置 → 模型** 里修改对应的 `Dev Swarm · ...` 槽位即可。
 
 ---
 
