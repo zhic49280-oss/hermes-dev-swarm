@@ -290,6 +290,39 @@ class SwarmDB:
             )
         return [self._hydrate_run(r) for r in rows]
 
+    def list_runs_with_counts(self, limit: int = 30) -> list[dict[str, Any]]:
+        runs = self.list_runs(limit=limit)
+        if not runs:
+            return []
+        ids = [r["id"] for r in runs]
+        placeholders = ",".join("?" for _ in ids)
+        counts_by_run: dict[str, dict[str, int]] = {
+            rid: {"total": 0, "active": 0, "done": 0, "blocked": 0} for rid in ids
+        }
+        with self._lock:
+            rows = (
+                self._get_conn()
+                .execute(
+                    f"SELECT run_id, status, COUNT(*) AS cnt FROM cards WHERE run_id IN ({placeholders}) GROUP BY run_id, status",
+                    ids,
+                )
+                .fetchall()
+            )
+        for r in rows:
+            bucket = counts_by_run.get(r["run_id"])
+            if bucket is None:
+                continue
+            n = int(r["cnt"] or 0)
+            st = str(r["status"] or "")
+            bucket["total"] += n
+            if st in ("developing", "review"):
+                bucket["active"] += n
+            elif st == "done":
+                bucket["done"] += n
+            elif st in ("blocked", "interrupted"):
+                bucket["blocked"] += n
+        return [{**run, "card_counts": counts_by_run.get(run["id"], {"total": 0, "active": 0, "done": 0, "blocked": 0})} for run in runs]
+
     def update_run(self, run_id: str, **fields: Any) -> Optional[dict[str, Any]]:
         if not fields:
             return self.get_run(run_id)
@@ -416,6 +449,13 @@ class SwarmDB:
         with self._lock:
             row = self._get_conn().execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
         return self._hydrate_card(row) if row else None
+
+    def delete_card(self, card_id: str) -> bool:
+        with self.tx() as conn:
+            conn.execute("DELETE FROM child_mappings WHERE card_id = ?", (card_id,))
+            conn.execute("DELETE FROM merge_queue WHERE card_id = ?", (card_id,))
+            cur = conn.execute("DELETE FROM cards WHERE id = ?", (card_id,))
+            return cur.rowcount > 0
 
     def list_cards(self, run_id: str, wave: Optional[int] = None) -> list[dict[str, Any]]:
         with self._lock:

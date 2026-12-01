@@ -455,6 +455,54 @@ class TestFastApiAndDesktopPlugin(unittest.TestCase):
         self.assertIn("has 0 cards yet", wake_text)
         self.assertIn("devswarm_lock_contract", wake_text)
 
+    def test_multi_run_counts_and_card_crud_endpoints(self) -> None:
+        r1 = self.db.create_run(title="Project One", goal="Audit API", mode="audit", controller_session_key="ses_p1")
+        r2 = self.db.create_run(title="Project Two", goal="Build UI", mode="collab")
+        self.db.create_card(run_id=r2["id"], role="frontend", title="Header", goal="Header UI", status="done")
+
+        # Create parallel cards via POST /runs/{run_id}/cards (with auto_wake=True on r1)
+        c1 = self.client.post(
+            f"/api/plugins/dev-swarm/runs/{r1['id']}/cards",
+            json={
+                "title": "Audit Auth",
+                "goal": "Check JWT storage",
+                "role": "researcher",
+                "wave": 1,
+                "ownership": ["src/auth.js"],
+                "auto_wake": True,
+            },
+        )
+        self.assertEqual(c1.status_code, 200)
+        p1 = c1.json()
+        self.assertTrue(p1["ok"])
+        self.assertEqual(p1["card"]["role"], "researcher")
+        self.assertEqual(p1["card"]["status"], "contract")
+        self.assertTrue(p1["woke_controller"])
+        self.assertIn("devswarm_dispatch_wave", self.orch.ctx.injected_messages[-1][0])
+
+        c2 = self.client.post(
+            f"/api/plugins/dev-swarm/runs/{r1['id']}/cards",
+            json={"title": "Audit CSS", "role": "researcher", "wave": 1, "auto_wake": False},
+        )
+        self.assertEqual(c2.status_code, 200)
+        cid2 = c2.json()["card"]["id"]
+
+        # GET /runs returns enriched card_counts for all coexisting runs
+        runs_resp = self.client.get("/api/plugins/dev-swarm/runs")
+        self.assertEqual(runs_resp.status_code, 200)
+        by_id = {r["id"]: r for r in runs_resp.json()["runs"]}
+        self.assertEqual(by_id[r1["id"]]["card_counts"]["total"], 2)
+        self.assertEqual(by_id[r1["id"]]["card_counts"]["done"], 0)
+        self.assertEqual(by_id[r2["id"]]["card_counts"]["total"], 1)
+        self.assertEqual(by_id[r2["id"]]["card_counts"]["done"], 1)
+
+        # DELETE /runs/{run_id}/cards/{card_id} removes card cleanly
+        del_resp = self.client.delete(f"/api/plugins/dev-swarm/runs/{r1['id']}/cards/{cid2}")
+        self.assertEqual(del_resp.status_code, 200)
+        self.assertEqual(del_resp.json()["deleted"], cid2)
+        self.assertIsNone(self.db.get_card(cid2))
+        self.assertEqual(len(self.db.list_cards(r1["id"])), 1)
+
 
 class TestAuditModeAndV04Fixes(unittest.TestCase):
     def setUp(self) -> None:

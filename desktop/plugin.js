@@ -1,26 +1,36 @@
 /**
- * Dev Swarm — Native Hermes Desktop War Room Plugin (v0.4).
+ * Dev Swarm — Native Hermes Desktop War Room Plugin (v0.5).
  *
  * Plain ESM (zero-build, no JSX syntax): imports strictly `@hermes/plugin-sdk`,
  * `react`, and `react/jsx-runtime`.
  *
- * Unified pure-panel workspace at `/dev-swarm`:
- *   - Left split pane: Embedded live streaming Architect chat (`session.create` /
- *     `session.resume` / `prompt.submit` + `ctx.onEvent` + `MessageTextContent`)
- *   - Right split pane: Native-Kanban-grade auto-collapsing board, contract &
- *     merge queue, team feed, role routing, and card inspection drawer.
+ * Designed to match Hermes native Kanban (`apps/desktop/src/plugins/kanban`):
+ *   - Clean single-row header + coexisting multi-run tab strip
+ *   - Fixed 256px (`w-64 shrink-0`) columns + auto-collapsing empty vertical rails
+ *   - Native card anatomy (left status stripe, 2-line title, 2-line clean excerpt,
+ *     role chip & short-ID footer) + dashed `+` card creation
+ *   - Slide-in / collapsible live Architect Chat pane (`ArchitectChatPane`)
+ *   - Native `Dialog` modals for creating concurrent Swarm runs & parallel task cards
  */
 
 import {
   Badge,
   Button,
+  Codicon,
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   EmptyState,
   GlyphSpinner,
+  Input,
   MessageTextContent,
   ROUTES_AREA,
   SIDEBAR_NAV_AREA,
   STATUSBAR_AREAS,
   ScrollArea,
+  SearchField,
   SegmentedControl,
   Select,
   SelectContent,
@@ -48,21 +58,14 @@ const ID = 'dev-swarm'
 const ROUTE = '/dev-swarm'
 
 const COLUMNS = [
-  { id: 'contract', title: '待契约 / 就绪', tone: 'muted', dotColor: 'var(--ui-text-tertiary, #64748b)' },
-  { id: 'developing', title: '开发中', tone: 'good', dotColor: '#3b82f6' },
-  { id: 'review', title: '审查测试', tone: 'warn', dotColor: '#f59e0b' },
-  { id: 'blocked', title: '受阻 / 中断', tone: 'bad', dotColor: '#ef4444' },
-  { id: 'done', title: '已完成', tone: 'good', dotColor: '#10b981' }
+  { id: 'contract', title: '待契约 / 就绪', tone: 'muted', color: '#64748b' },
+  { id: 'developing', title: '开发中', tone: 'good', color: '#3b82f6' },
+  { id: 'review', title: '审查测试', tone: 'warn', color: '#f59e0b' },
+  { id: 'blocked', title: '受阻 / 中断', tone: 'bad', color: '#ef4444' },
+  { id: 'done', title: '已完成', tone: 'good', color: '#10b981' }
 ]
 
-const STATUS_STRIPE = {
-  contract: 'border-l-2 border-l-sky-500',
-  developing: 'border-l-2 border-l-blue-500',
-  review: 'border-l-2 border-l-amber-500',
-  blocked: 'border-l-2 border-l-destructive',
-  interrupted: 'border-l-2 border-l-destructive',
-  done: 'border-l-2 border-l-emerald-500'
-}
+const COLUMN_COLOR = Object.fromEntries(COLUMNS.map(c => [c.id, c.color]))
 
 const ROLE_META = {
   architect: {
@@ -191,6 +194,22 @@ function parseSwarmInput(rawText, selectedMode) {
     }
   }
   return { mode, goal }
+}
+
+function normalizeHistoryMessages(rawMsgs) {
+  const normalized = []
+  if (!Array.isArray(rawMsgs)) return normalized
+  for (let i = 0; i < rawMsgs.length; i++) {
+    const m = rawMsgs[i]
+    if (!m) continue
+    if (m.role === 'user' || m.role === 'assistant') {
+      const txt = String(m.text || m.content || '').trim()
+      if (txt) normalized.push({ id: `m-${i}-${m.row_id || i}`, role: m.role, text: txt })
+    } else if (m.role === 'tool' && m.name) {
+      normalized.push({ id: `t-${i}`, role: 'tool', name: m.name, context: m.context || '' })
+    }
+  }
+  return normalized
 }
 
 function openControllerSession(sessionKey) {
@@ -350,7 +369,7 @@ function PlanApprovalCard({ ctx, attrs }) {
               size: 'xs',
               variant: 'ghost',
               onClick: () => host.navigate(ROUTE),
-              children: '打开工作台'
+              children: '打开看板'
             })
           ]
         })
@@ -367,9 +386,9 @@ function CardTile({ card, liveInfo, isStalled, selected, onSelect }) {
   const isLive = Boolean(liveInfo && liveInfo.status === 'running')
   const isVerifying = card.status === 'review' && Boolean(card.verifier_subagent_id)
   const isBlocked = card.status === 'blocked' || card.status === 'interrupted'
-  const dotTone = isStalled || isBlocked ? 'bad' : isLive || isVerifying ? 'good' : card.status === 'done' ? 'good' : 'muted'
+  const colKey = isBlocked ? 'blocked' : card.status
+  const leftTone = COLUMN_COLOR[colKey] || '#64748b'
   const elapsed = formatElapsed(card.last_activity_at)
-  const stripeClass = STATUS_STRIPE[card.status] || ''
   const preview = plainPreview(card.blocked_reason || card.last_rejection_reason || card.summary || card.goal)
   const shortId = String(card.id || '').slice(-6)
 
@@ -379,71 +398,396 @@ function CardTile({ card, liveInfo, isStalled, selected, onSelect }) {
       haptic('tap')
       onSelect(card)
     },
+    style: { borderLeftColor: leftTone },
     className: [
-      'group relative flex w-full min-w-0 flex-col gap-2 overflow-hidden rounded-md border border-(--ui-stroke-tertiary,var(--border)) bg-(--ui-bg-elevated,var(--card)) p-2.5 text-left shadow-xs transition-colors hover:bg-primary/[0.06]',
-      stripeClass,
-      selected ? 'border-primary ring-1 ring-primary/30' : ''
+      'group relative flex w-full shrink-0 flex-col gap-2 overflow-hidden rounded-md border border-(--ui-stroke-tertiary,var(--border)) border-l-2 bg-(--ui-bg-elevated,var(--card)) p-2.5 text-left transition-colors hover:bg-primary/[0.06]',
+      selected ? 'border-primary bg-primary/[0.05] ring-1 ring-primary/30' : ''
     ].join(' '),
     children: [
-      jsxs('div', {
-        className: 'flex w-full min-w-0 items-center justify-between gap-1.5',
-        children: [
-          jsxs('div', {
-            className: 'flex min-w-0 flex-1 items-center gap-1.5',
-            children: [
-              jsx('span', {
-                className: `inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[0.6875rem] font-semibold ${roleInfo.chipClass}`,
-                children: roleInfo.badge
-              }),
-              jsx('span', {
-                className: 'min-w-0 flex-1 truncate text-[0.8125rem] font-medium leading-snug text-foreground',
-                children: card.title
-              })
-            ]
-          }),
-          jsx('span', {
-            className: 'shrink-0 tabular-nums text-[0.625rem] text-muted-foreground',
-            children: `W${card.wave}${elapsed ? ` · ${elapsed}` : ''}`
-          })
-        ]
+      jsx('div', {
+        className: 'line-clamp-2 w-full min-w-0 break-words text-[0.8125rem] font-medium leading-snug text-foreground',
+        children: card.title
       }),
       preview &&
         jsx('div', {
-          className: 'w-full min-w-0 break-words line-clamp-2 text-[0.6875rem] leading-snug text-(--ui-text-tertiary,var(--muted-foreground))',
+          className: 'line-clamp-2 w-full min-w-0 break-words text-[0.6875rem] leading-snug text-(--ui-text-tertiary,var(--muted-foreground))',
           children: preview
         }),
       jsxs('div', {
-        className: 'flex w-full min-w-0 items-center justify-between gap-1.5 pt-0.5 text-[0.625rem]',
+        className: 'flex w-full min-w-0 items-center gap-1.5 pt-0.5 text-[0.625rem] text-(--ui-text-tertiary,var(--muted-foreground))',
         children: [
-          jsxs('div', {
-            className: 'flex min-w-0 flex-1 items-center gap-1.5',
-            children: [
-              jsx(StatusDot, { tone: dotTone }),
-              jsx('span', {
-                className: 'min-w-0 truncate text-muted-foreground',
-                children: isLive && liveInfo.last_tool
-                  ? `${liveInfo.last_tool} · ${liveInfo.tool_count || 0}`
-                  : isVerifying
-                    ? 'V 审查验证中…'
-                    : isLive
-                      ? '运行中…'
-                      : card.status === 'interrupted'
-                        ? '进程中断（可恢复）'
-                        : roleInfo.label
-              })
-            ]
+          jsx('span', {
+            title: roleInfo.label,
+            className: `inline-flex size-4.5 shrink-0 items-center justify-center rounded-full text-[0.625rem] font-semibold ${roleInfo.chipClass}`,
+            children: roleInfo.badge
           }),
+          (isLive || isVerifying || isStalled || card.status === 'interrupted') &&
+            jsx('span', {
+              className: `min-w-0 truncate ${isStalled || card.status === 'interrupted' ? 'text-destructive font-medium' : 'text-foreground/80'}`,
+              children: isStalled
+                ? '超时告警'
+                : card.status === 'interrupted'
+                  ? '已中断'
+                  : isVerifying
+                    ? 'V 审查中'
+                    : liveInfo?.last_tool
+                      ? `${liveInfo.last_tool} · ${liveInfo.tool_count || 0}`
+                      : '运行中'
+            }),
           jsxs('div', {
-            className: 'flex shrink-0 items-center gap-1',
+            className: 'ml-auto flex shrink-0 items-center gap-1.5',
             children: [
-              isStalled && jsx(Badge, { variant: 'destructive', children: '超时告警' }),
-              card.rejections > 0 && jsx(Badge, { variant: 'warn', children: `打回 ${card.rejections}` }),
-              jsx('span', { className: 'font-mono text-[0.625rem] text-muted-foreground/70', children: shortId })
+              card.rejections > 0 &&
+                jsx('span', {
+                  className: 'inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-300',
+                  children: `↺${card.rejections}`
+                }),
+              jsx('span', {
+                className: 'tabular-nums text-muted-foreground/80',
+                children: `W${card.wave}${elapsed ? ` · ${elapsed}` : ''}`
+              }),
+              jsx('span', {
+                className: 'font-mono text-(--ui-text-quaternary,var(--muted-foreground))',
+                children: shortId
+              })
             ]
           })
         ]
       })
     ]
+  })
+}
+
+function NewCardDialog({ ctx, open, onClose, run, defaultWave = 1 }) {
+  const qc = useQueryClient()
+  const [title, setTitle] = useState('')
+  const [goal, setGoal] = useState('')
+  const [role, setRole] = useState(run?.mode === 'audit' ? 'researcher' : 'backend')
+  const [wave, setWave] = useState(String(defaultWave))
+  const [ownershipText, setOwnershipText] = useState('')
+  const [autoWake, setAutoWake] = useState(true)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (open) {
+      setTitle('')
+      setGoal('')
+      setRole(run?.mode === 'audit' ? 'researcher' : 'backend')
+      setWave(String(defaultWave))
+      setOwnershipText('')
+      setAutoWake(Boolean(run?.phase === 'running' && run?.controller_session_key))
+      setError('')
+    }
+  }, [open, run?.mode, run?.phase, run?.controller_session_key, defaultWave])
+
+  const createMut = useMutation({
+    mutationFn: () =>
+      ctx.rest(`/runs/${encodeURIComponent(run.id)}/cards`, {
+        method: 'POST',
+        body: {
+          title: title.trim(),
+          goal: goal.trim() || title.trim(),
+          role,
+          wave: Math.max(0, Math.min(20, Number(wave) || 1)),
+          ownership: ownershipText
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean),
+          auto_wake: Boolean(autoWake && run?.phase === 'running' && run?.controller_session_key)
+        }
+      }),
+    onSuccess: data => {
+      haptic('success')
+      qc.invalidateQueries({ queryKey: [ID] })
+      onClose()
+      host.notify({
+        kind: 'info',
+        message: data?.woke_controller ? '已创建卡片并通知架构师派发执行。' : '已添加到「待契约 / 就绪」列。'
+      })
+    },
+    onError: err => {
+      setError(String(err?.message || err || '创建失败'))
+    }
+  })
+
+  if (!run) return null
+
+  return jsx(Dialog, {
+    open,
+    onOpenChange: v => {
+      if (!v) onClose()
+    },
+    children: jsxs(DialogContent, {
+      className: 'w-[min(34rem,94vw)] max-w-none',
+      children: [
+        jsx(DialogHeader, {
+          children: jsx(DialogTitle, { children: '新建并行任务卡' })
+        }),
+        jsxs('div', {
+          className: 'flex flex-col gap-3 text-xs',
+          children: [
+            jsxs('div', {
+              className: 'flex flex-col gap-1',
+              children: [
+                jsx('span', { className: 'font-medium text-muted-foreground', children: '任务标题' }),
+                jsx(Input, {
+                  autoFocus: true,
+                  value: title,
+                  onChange: e => setTitle(e.target.value),
+                  onKeyDown: e => {
+                    if (e.key === 'Enter' && !e.nativeEvent?.isComposing && title.trim() && !createMut.isPending) {
+                      e.preventDefault()
+                      createMut.mutate()
+                    }
+                  },
+                  placeholder: '例如：审查 sw.js 离线缓存安全性 / 实现登录接口'
+                })
+              ]
+            }),
+            jsxs('div', {
+              className: 'flex flex-col gap-1',
+              children: [
+                jsx('span', { className: 'font-medium text-muted-foreground', children: '执行目标与验收要求' }),
+                jsx(Textarea, {
+                  rows: 3,
+                  value: goal,
+                  onChange: e => setGoal(e.target.value),
+                  placeholder: '具体描述子智能体需要完成的工作、边界与输出结果（可留空默认同标题）'
+                })
+              ]
+            }),
+            jsxs('div', {
+              className: 'grid grid-cols-2 gap-3',
+              children: [
+                jsxs('div', {
+                  className: 'flex flex-col gap-1',
+                  children: [
+                    jsx('span', { className: 'font-medium text-muted-foreground', children: '指派角色' }),
+                    jsxs(Select, {
+                      value: role,
+                      onValueChange: setRole,
+                      children: [
+                        jsx(SelectTrigger, { className: 'h-8 text-xs', children: jsx(SelectValue, {}) }),
+                        jsxs(SelectContent, {
+                          children: [
+                            jsx(SelectItem, { value: 'researcher', children: 'R · 代码侦察员（只读）' }, 'researcher'),
+                            jsx(SelectItem, { value: 'frontend', children: 'F · UI / 前端工程师' }, 'frontend'),
+                            jsx(SelectItem, { value: 'backend', children: 'B · 后端工程师' }, 'backend'),
+                            jsx(SelectItem, { value: 'verifier', children: 'V · 对抗式审查测试' }, 'verifier'),
+                            jsx(SelectItem, { value: 'architect', children: 'A · 架构师拆解' }, 'architect')
+                          ]
+                        })
+                      ]
+                    })
+                  ]
+                }),
+                jsxs('div', {
+                  className: 'flex flex-col gap-1',
+                  children: [
+                    jsx('span', { className: 'font-medium text-muted-foreground', children: '所属波次 (Wave)' }),
+                    jsx(Input, {
+                      type: 'number',
+                      min: 0,
+                      max: 20,
+                      value: wave,
+                      onChange: e => setWave(e.target.value)
+                    })
+                  ]
+                })
+              ]
+            }),
+            jsxs('div', {
+              className: 'flex flex-col gap-1',
+              children: [
+                jsx('span', { className: 'font-medium text-muted-foreground', children: '负责文件 / 目录路径（可选，逗号分隔）' }),
+                jsx(Input, {
+                  value: ownershipText,
+                  onChange: e => setOwnershipText(e.target.value),
+                  placeholder: '例如：src/auth/, tests/test_auth.py'
+                })
+              ]
+            }),
+            run.phase === 'running' &&
+              run.controller_session_key &&
+              jsxs('div', {
+                className: 'flex items-center justify-between rounded-md border border-border bg-muted/40 px-3 py-2',
+                children: [
+                  jsx('span', { className: 'text-foreground', children: '创建后立即唤醒架构师安排派发' }),
+                  jsx(Button, {
+                    type: 'button',
+                    size: 'xs',
+                    variant: autoWake ? 'default' : 'outline',
+                    onClick: () => setAutoWake(v => !v),
+                    children: autoWake ? '已开启' : '仅入列'
+                  })
+                ]
+              }),
+            error && jsx('div', { className: 'text-destructive', children: error })
+          ]
+        }),
+        jsxs(DialogFooter, {
+          children: [
+            jsx(Button, { variant: 'ghost', size: 'sm', onClick: onClose, children: '取消' }),
+            jsx(Button, {
+              size: 'sm',
+              disabled: !title.trim() || createMut.isPending,
+              onClick: () => createMut.mutate(),
+              children: createMut.isPending ? '创建中…' : '创建卡片'
+            })
+          ]
+        })
+      ]
+    })
+  })
+}
+
+function NewRunDialog({ ctx, open, onClose, onCreated }) {
+  const qc = useQueryClient()
+  const [title, setTitle] = useState('')
+  const [goal, setGoal] = useState('')
+  const [repoPath, setRepoPath] = useState('')
+  const [mode, setMode] = useState('audit')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (open) {
+      setTitle('')
+      setGoal('')
+      setRepoPath('')
+      setMode('audit')
+      setBusy(false)
+      setError('')
+    }
+  }, [open])
+
+  const submit = async () => {
+    const cleanGoal = goal.trim() || title.trim()
+    const cleanTitle = (title.trim() || cleanGoal).slice(0, 64)
+    if (!cleanGoal || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      const createdSess = await host.request('session.create', { title: cleanTitle })
+      const rtSid = String(createdSess?.session_id || '')
+      const storedSid = String(createdSess?.stored_session_id || '')
+      const runRes = await ctx.rest('/runs', {
+        method: 'POST',
+        body: {
+          title: cleanTitle,
+          goal: cleanGoal,
+          mode,
+          repo_path: repoPath.trim(),
+          controller_session_key: storedSid
+        }
+      })
+      const run = runRes && runRes.run
+      if (!run || !run.id) throw new Error('未能创建 Swarm 项目')
+
+      qc.invalidateQueries({ queryKey: [ID] })
+      onCreated?.(run.id)
+      onClose()
+      haptic('success')
+
+      if (rtSid) {
+        const repoHint = run.repo_path ? ` | repo_path: ${run.repo_path}` : ''
+        const modeHint =
+          run.mode === 'audit'
+            ? '只读审查模式（audit）：请直接用 devswarm_lock_contract / devswarm_dispatch_wave 派发只读侦察卡，无需重型契约。'
+            : run.mode === 'goal'
+              ? '目标模式（goal）：请先侦察/锁定契约与卡片，再全自动按波次推进并核验。'
+              : '协作模式（collab）：请先分析/锁定契约并拆分卡片，等待确认后派发编码波次。'
+        const promptText = `[Dev Swarm Run: ${run.id} | mode: ${run.mode}${repoHint} | controller_session_key: ${storedSid}]\n${modeHint}\n\n${cleanGoal}`
+        host.request('prompt.submit', { session_id: rtSid, text: promptText }).catch(() => {})
+      }
+    } catch (err) {
+      setError(String(err?.message || err || '创建失败'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return jsx(Dialog, {
+    open,
+    onOpenChange: v => {
+      if (!v) onClose()
+    },
+    children: jsxs(DialogContent, {
+      className: 'w-[min(36rem,94vw)] max-w-none',
+      children: [
+        jsx(DialogHeader, {
+          children: jsx(DialogTitle, { children: '新建并行的 Swarm 项目' })
+        }),
+        jsxs('div', {
+          className: 'flex flex-col gap-3 text-xs',
+          children: [
+            jsxs('div', {
+              className: 'flex items-center justify-between gap-2',
+              children: [
+                jsx('span', { className: 'font-medium text-muted-foreground', children: '运行模式' }),
+                jsx(SegmentedControl, {
+                  sizing: 'content',
+                  value: mode,
+                  onChange: setMode,
+                  options: [
+                    { id: 'audit', label: '审查（只读）' },
+                    { id: 'collab', label: '协作开发' },
+                    { id: 'goal', label: '目标全自动' }
+                  ]
+                })
+              ]
+            }),
+            jsxs('div', {
+              className: 'flex flex-col gap-1',
+              children: [
+                jsx('span', { className: 'font-medium text-muted-foreground', children: '项目名称（可选，默认截取需求）' }),
+                jsx(Input, {
+                  autoFocus: true,
+                  value: title,
+                  onChange: e => setTitle(e.target.value),
+                  placeholder: '例如：Pearl Wallet 安全与架构优化'
+                })
+              ]
+            }),
+            jsxs('div', {
+              className: 'flex flex-col gap-1',
+              children: [
+                jsx('span', { className: 'font-medium text-muted-foreground', children: '目标与需求描述' }),
+                jsx(Textarea, {
+                  rows: 3,
+                  value: goal,
+                  onChange: e => setGoal(e.target.value),
+                  placeholder: '例如：先分析 E:\\vscode\\pearl-walle，拆解安全漏洞与性能优化项，不要改代码'
+                })
+              ]
+            }),
+            jsxs('div', {
+              className: 'flex flex-col gap-1',
+              children: [
+                jsx('span', { className: 'font-medium text-muted-foreground', children: '项目目录路径（可选，也会自动从描述中识别）' }),
+                jsx(Input, {
+                  value: repoPath,
+                  onChange: e => setRepoPath(e.target.value),
+                  placeholder: '例如：E:\\vscode\\pearl-walle'
+                })
+              ]
+            }),
+            error && jsx('div', { className: 'text-destructive', children: error })
+          ]
+        }),
+        jsxs(DialogFooter, {
+          children: [
+            jsx(Button, { variant: 'ghost', size: 'sm', onClick: onClose, children: '取消' }),
+            jsx(Button, {
+              size: 'sm',
+              disabled: (!goal.trim() && !title.trim()) || busy,
+              onClick: submit,
+              children: busy ? '创建并启动中…' : '创建并让架构师启动'
+            })
+          ]
+        })
+      ]
+    })
   })
 }
 
@@ -478,6 +822,19 @@ function CardDetailDrawer({ ctx, runId, card, liveInfo, runtimeSid, onClose }) {
     }
   })
 
+  const deleteMut = useMutation({
+    mutationFn: () =>
+      ctx.rest(`/runs/${encodeURIComponent(runId)}/cards/${encodeURIComponent(card.id)}`, {
+        method: 'DELETE'
+      }),
+    onSuccess: () => {
+      haptic('tap')
+      qc.invalidateQueries({ queryKey: [ID] })
+      onClose()
+      host.notify({ kind: 'info', message: '已删除任务卡。' })
+    }
+  })
+
   const steerMut = useMutation({
     mutationFn: text =>
       host.request('subagent.steer', {
@@ -508,10 +865,10 @@ function CardDetailDrawer({ ctx, runId, card, liveInfo, runtimeSid, onClose }) {
   const isBlocked = card.status === 'blocked' || card.status === 'interrupted'
 
   return jsxs('div', {
-    className: 'flex h-full w-96 max-w-full shrink-0 flex-col border-l border-border bg-card',
+    className: 'flex h-full min-h-0 w-96 max-w-full shrink-0 flex-col border-l border-border bg-card',
     children: [
       jsxs('div', {
-        className: 'flex items-center justify-between gap-2 border-b border-border px-3 py-2.5',
+        className: 'flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2.5',
         children: [
           jsxs('div', {
             className: 'flex min-w-0 items-center gap-1.5',
@@ -520,7 +877,20 @@ function CardDetailDrawer({ ctx, runId, card, liveInfo, runtimeSid, onClose }) {
               jsx('span', { className: 'truncate text-xs font-semibold text-foreground', children: card.title })
             ]
           }),
-          jsx(Button, { size: 'xs', variant: 'ghost', onClick: onClose, children: '关闭' })
+          jsxs('div', {
+            className: 'flex shrink-0 items-center gap-1',
+            children: [
+              jsx(Button, {
+                size: 'xs',
+                variant: 'ghost',
+                className: 'text-destructive hover:text-destructive',
+                disabled: deleteMut.isPending,
+                onClick: () => deleteMut.mutate(),
+                children: '删除'
+              }),
+              jsx(Button, { size: 'xs', variant: 'ghost', onClick: onClose, children: '关闭' })
+            ]
+          })
         ]
       }),
       jsx(ScrollArea, {
@@ -658,7 +1028,7 @@ function CardDetailDrawer({ ctx, runId, card, liveInfo, runtimeSid, onClose }) {
 function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExternal, onCollapse, newRunTrigger }) {
   const qc = useQueryClient()
   const [draft, setDraft] = useState('')
-  const [draftMode, setDraftMode] = useState('collab')
+  const [draftMode, setDraftMode] = useState('audit')
   const [detachedNewChat, setDetachedNewChat] = useState(false)
   const [chatSid, setChatSid] = useState({ runtimeSid: '', storedSid: '', boundRunId: '' })
   const [messages, setMessages] = useState([])
@@ -696,7 +1066,18 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
     }
   }, [newRunTrigger, startFreshDraft])
 
-  // Sync with selected run's controller_session_key when not in explicit new-chat draft mode.
+  const refreshFromStoredSession = useCallback(storedKey => {
+    if (!storedKey) return
+    host
+      .request('session.resume', { session_id: storedKey })
+      .then(res => {
+        if (chatSidRef.current.storedSid !== storedKey) return
+        setMessages(normalizeHistoryMessages(res?.messages))
+        setIsStreaming(Boolean(res?.running))
+      })
+      .catch(() => {})
+  }, [])
+
   useEffect(() => {
     if (detachedNewChat) return
     if (!activeRun) {
@@ -734,19 +1115,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
         loadedStoredRef.current = storedKey
         const rtSid = String(res?.session_id || '')
         setChatSid({ runtimeSid: rtSid, storedSid: storedKey, boundRunId: activeRun.id })
-        const rawMsgs = Array.isArray(res?.messages) ? res.messages : []
-        const normalized = []
-        for (let i = 0; i < rawMsgs.length; i++) {
-          const m = rawMsgs[i]
-          if (!m) continue
-          if (m.role === 'user' || m.role === 'assistant') {
-            const txt = String(m.text || m.content || '').trim()
-            if (txt) normalized.push({ id: `m-${i}-${m.row_id || i}`, role: m.role, text: txt })
-          } else if (m.role === 'tool' && m.name) {
-            normalized.push({ id: `t-${i}`, role: 'tool', name: m.name, context: m.context || '' })
-          }
-        }
-        setMessages(normalized)
+        setMessages(normalizeHistoryMessages(res?.messages))
         setIsStreaming(Boolean(res?.running))
         setStreamingText('')
         streamingRef.current = ''
@@ -764,7 +1133,6 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
     }
   }, [activeRun?.id, activeRun?.controller_session_key, detachedNewChat])
 
-  // Subscribe to real-time Gateway streaming events for the bound Architect runtime session.
   useEffect(() => {
     const matchSid = ev => {
       const target = chatSidRef.current.runtimeSid
@@ -831,6 +1199,8 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
             if (last && last.role === 'assistant' && last.text === finalText) return prev
             return [...prev, { id: `done-${Date.now()}-${Math.random()}`, role: 'assistant', text: finalText }]
           })
+        } else if (chatSidRef.current.storedSid) {
+          refreshFromStoredSession(chatSidRef.current.storedSid)
         }
         qc.invalidateQueries({ queryKey: [ID] })
       }),
@@ -838,8 +1208,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
         if (!matchSid(ev)) return
         setIsStreaming(false)
         setActiveTool(null)
-        const msg = String(ev.payload?.message || ev.payload?.error || '架构师回复中断')
-        setChatError(msg)
+        setChatError(String(ev.payload?.message || ev.payload?.error || '架构师回复中断'))
       })
     ]
 
@@ -848,7 +1217,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
         if (typeof off === 'function') off()
       }
     }
-  }, [ctx, qc])
+  }, [ctx, qc, refreshFromStoredSession])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
@@ -865,9 +1234,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
       let rtSid = chatSidRef.current.runtimeSid
       let storedSid = chatSidRef.current.storedSid
       const needNewRun = detachedNewChat || !activeRun
-
       const parsed = parseSwarmInput(raw, draftMode)
-      const displayUserText = raw
 
       if (!rtSid) {
         const createdSession = await host.request('session.create', {
@@ -875,9 +1242,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
         })
         rtSid = String(createdSession?.session_id || '')
         storedSid = String(createdSession?.stored_session_id || '')
-        if (!rtSid) {
-          throw new Error('未能创建主控会话（session_id 为空）')
-        }
+        if (!rtSid) throw new Error('未能创建主控会话（session_id 为空）')
         loadedStoredRef.current = storedSid
       }
 
@@ -893,9 +1258,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
           }
         })
         const createdRun = runRes && runRes.run
-        if (!createdRun || !createdRun.id) {
-          throw new Error('创建 Swarm 任务失败')
-        }
+        if (!createdRun || !createdRun.id) throw new Error('创建 Swarm 任务失败')
         setDetachedNewChat(false)
         setChatSid({ runtimeSid: rtSid, storedSid, boundRunId: createdRun.id })
         qc.invalidateQueries({ queryKey: [ID] })
@@ -924,15 +1287,12 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
       }
 
       setDraft('')
-      setMessages(prev => [...prev, { id: `u-${Date.now()}`, role: 'user', text: displayUserText }])
+      setMessages(prev => [...prev, { id: `u-${Date.now()}`, role: 'user', text: raw }])
       setIsStreaming(true)
       streamingRef.current = ''
       setStreamingText('')
 
-      await host.request('prompt.submit', {
-        session_id: rtSid,
-        text: promptText
-      })
+      await host.request('prompt.submit', { session_id: rtSid, text: promptText })
     } catch (err) {
       setIsStreaming(false)
       setChatError(String(err?.message || err || '发送失败'))
@@ -945,10 +1305,10 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
   const showModePicker = detachedNewChat || !activeRun
 
   return jsxs('div', {
-    className: 'flex h-full w-96 max-w-[44%] min-w-72 shrink-0 flex-col border-r border-border bg-card',
+    className: 'flex h-full min-h-0 w-96 max-w-[42%] min-w-72 shrink-0 flex-col overflow-hidden border-r border-border bg-card',
     children: [
       jsxs('div', {
-        className: 'flex items-center justify-between gap-2 border-b border-border px-3 py-2',
+        className: 'flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2',
         children: [
           jsxs('div', {
             className: 'flex min-w-0 items-center gap-1.5',
@@ -964,18 +1324,12 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
           jsxs('div', {
             className: 'flex shrink-0 items-center gap-1',
             children: [
-              jsx(Button, {
-                size: 'xs',
-                variant: 'ghost',
-                onClick: startFreshDraft,
-                children: '+ 新任务'
-              }),
               effectiveStoredSid &&
                 jsx(Button, {
                   size: 'xs',
                   variant: 'ghost',
                   onClick: () => onOpenExternal(effectiveStoredSid),
-                  children: '全屏打开'
+                  children: '全屏会话'
                 }),
               jsx(Button, {
                 size: 'xs',
@@ -999,14 +1353,14 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
             messages.length === 0 &&
             !streamingText &&
             jsxs('div', {
-              className: 'flex flex-col gap-2.5 rounded-lg border border-dashed border-border bg-muted/30 p-3 text-xs text-muted-foreground',
+              className: 'flex flex-col gap-2 rounded-lg border border-dashed border-border bg-muted/30 p-3 text-xs text-muted-foreground',
               children: [
-                jsx('div', { className: 'font-medium text-foreground', children: showModePicker ? '在这里直接与架构师对话启动任务' : '继续与架构师协作对齐' }),
+                jsx('div', { className: 'font-medium text-foreground', children: showModePicker ? '直接向架构师下达需求' : '继续与架构师协作对齐' }),
                 jsx('div', {
                   className: 'leading-relaxed',
                   children: showModePicker
-                    ? '选择工作模式后描述你的目标与项目路径。只读排查会自动走轻量「审查」流，无需重契约；需要发图或贴大文件时可点右上角「全屏打开」。'
-                    : `当前绑定任务「${activeRun?.title || ''}」。直接补充需求、调整分工或要求复查，右侧看板会实时刷新。`
+                    ? '选择工作模式并输入项目目标或仓库路径，只读分析会自动进入「审查」模式；需要发截图/大文件可点上方「全屏会话」。'
+                    : `当前绑定任务「${activeRun?.title || ''}」。发送补充指令后会实时调度右侧看板。`
                 })
               ]
             }),
@@ -1070,7 +1424,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
         ]
       }),
       jsxs('div', {
-        className: 'flex flex-col gap-2 border-t border-border bg-card p-3',
+        className: 'flex shrink-0 flex-col gap-2 border-t border-border bg-card p-3',
         children: [
           showModePicker &&
             jsxs('div', {
@@ -1082,7 +1436,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
                   value: draftMode,
                   onChange: setDraftMode,
                   options: [
-                    { id: 'audit', label: '审查（只读）' },
+                    { id: 'audit', label: '审查' },
                     { id: 'collab', label: '协作' },
                     { id: 'goal', label: '目标' }
                   ]
@@ -1091,7 +1445,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
             }),
           jsx(Textarea, {
             ref: inputRef,
-            rows: 3,
+            rows: 2,
             value: draft,
             onChange: e => setDraft(e.target.value),
             onKeyDown: e => {
@@ -1101,21 +1455,21 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
               }
             },
             placeholder: showModePicker
-              ? '描述需求与目录，如：先分析 E:\\vscode\\pearl-walle，不要改代码 (Enter 发送)'
-              : '继续向架构师提问、补充约束或调整波次… (Enter 发送，Shift+Enter 换行)'
+              ? '输入目标与目录（如：先分析 E:\\vscode\\pearl-walle）…'
+              : '向架构师发送指令、补充约束或调整波次…'
           }),
           jsxs('div', {
             className: 'flex items-center justify-between gap-2',
             children: [
               jsx('span', {
                 className: 'truncate text-[0.6875rem] text-muted-foreground',
-                children: effectiveStoredSid ? '已连入实时会话' : '发送后自动创建主控会话'
+                children: effectiveStoredSid ? 'Enter 发送 · Shift+Enter 换行' : '发送后自动创建架构师会话'
               }),
               jsx(Button, {
                 size: 'xs',
                 disabled: !draft.trim() || sending,
                 onClick: handleSend,
-                children: sending ? '发送中…' : isStreaming ? '发送' : '发给架构师'
+                children: sending ? '发送中…' : isStreaming ? '发送' : '发送'
               })
             ]
           })
@@ -1137,10 +1491,12 @@ function WarRoom({ ctx }) {
   const [tab, setTab] = useState('kanban')
   const [selectedCardId, setSelectedCardId] = useState('')
   const [roleFilter, setRoleFilter] = useState('all')
-  const [waveFilter, setWaveFilter] = useState('all')
-  const [chatOpen, setChatOpen] = useState(true)
+  const [search, setSearch] = useState('')
+  const [chatToggle, setChatToggle] = useState(null)
   const [newRunTrigger, setNewRunTrigger] = useState(0)
   const [colOverrides, setColOverrides] = useState({})
+  const [newCardOpen, setNewCardOpen] = useState(false)
+  const [newRunOpen, setNewRunOpen] = useState(false)
 
   const activeRunId = useMemo(() => {
     if (pickedRunId && runs.some(r => r.id === pickedRunId)) return pickedRunId
@@ -1168,21 +1524,20 @@ function WarRoom({ ctx }) {
     [detailQuery.data]
   )
 
-  const waveOptions = useMemo(() => {
-    return Array.from(new Set(cards.map(c => Number(c.wave)))).sort((a, b) => a - b)
-  }, [cards])
-
-  const filteredCards = useMemo(
-    () =>
-      cards.filter(c => {
-        if (roleFilter !== 'all' && c.role !== roleFilter) return false
-        if (waveFilter !== 'all' && String(c.wave) !== waveFilter) return false
-        return true
-      }),
-    [cards, roleFilter, waveFilter]
-  )
+  const filteredCards = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return cards.filter(c => {
+      if (roleFilter !== 'all' && c.role !== roleFilter) return false
+      if (q) {
+        const hay = `${c.title || ''} ${c.goal || ''} ${c.summary || ''} ${c.id || ''}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }, [cards, roleFilter, search])
 
   const selectedCard = useMemo(() => cards.find(c => c.id === selectedCardId) || null, [cards, selectedCardId])
+  const chatOpen = chatToggle !== null ? chatToggle : runs.length === 0
 
   const modeMut = useMutation({
     mutationFn: mode => ctx.rest(`/runs/${encodeURIComponent(activeRunId)}/mode`, { method: 'POST', body: { mode } }),
@@ -1212,68 +1567,102 @@ function WarRoom({ ctx }) {
   })
 
   const roles = (rolesQuery.data && rolesQuery.data.roles) || []
-  const activeCount = cards.filter(
-    c => c.status === 'developing' || (c.status === 'review' && Boolean(c.verifier_subagent_id))
-  ).length
+  const boardHasWork = cards.length > 0
 
   const toggleColumn = (colId, isCurrentlyCollapsed) => {
     setColOverrides(prev => ({ ...prev, [colId]: isCurrentlyCollapsed ? 'expanded' : 'collapsed' }))
   }
 
   return jsxs('div', {
-    className: 'flex h-full min-h-0 flex-col bg-background text-foreground',
+    className: 'relative flex h-full min-h-0 flex-col overflow-hidden bg-(--ui-surface-background,var(--background)) text-foreground',
     children: [
-      jsxs('div', {
-        className: 'flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-4 py-2.5',
+      jsxs('header', {
+        className: 'flex shrink-0 flex-wrap items-center gap-2 border-b border-(--ui-stroke-tertiary,var(--border)) px-4 py-2',
         children: [
-          jsxs('div', {
-            className: 'flex min-w-0 flex-wrap items-center gap-2',
-            children: [
-              jsx('span', { className: 'shrink-0 text-sm font-semibold tracking-tight text-foreground', children: 'Dev Swarm' }),
-              jsx(Button, {
-                size: 'xs',
-                variant: chatOpen ? 'secondary' : 'default',
-                onClick: () => setChatOpen(v => !v),
-                children: chatOpen ? '收起对话' : '主控对话'
-              }),
-              jsx(Button, {
-                size: 'xs',
-                variant: 'ghost',
-                onClick: () => {
-                  setChatOpen(true)
-                  setNewRunTrigger(n => n + 1)
-                },
-                children: '+ 新任务'
-              }),
-              runs.length > 0 &&
-                jsxs(Select, {
-                  value: activeRunId,
-                  onValueChange: v => {
-                    setPickedRunId(v)
-                    setSelectedCardId('')
-                    setWaveFilter('all')
-                  },
-                  children: [
-                    jsx(SelectTrigger, {
-                      className: 'h-7 w-56 max-w-56 min-w-0 overflow-hidden text-xs [&>span]:min-w-0 [&>span]:flex-1 [&>span]:truncate [&>span]:text-left',
-                      children: jsx(SelectValue, { placeholder: '选择任务' })
-                    }),
-                    jsx(SelectContent, {
-                      children: runs.map(r => jsx(SelectItem, { key: r.id, value: r.id, children: r.title }, r.id))
-                    })
-                  ]
-                }),
-              run &&
-                jsx(Badge, {
-                  variant: (PHASE_BADGE[run.phase] || PHASE_BADGE.planning).variant,
-                  children: (PHASE_BADGE[run.phase] || { label: run.phase }).label
-                })
-            ]
-          }),
+          jsx('h1', { className: 'shrink-0 text-sm font-semibold text-foreground', children: 'Dev Swarm' }),
           run &&
-            jsxs('div', {
-              className: 'flex flex-wrap items-center gap-2',
+            jsx('span', {
+              className: 'rounded-full bg-(--ui-bg-quaternary,var(--muted)) px-1.5 py-px text-[0.625rem] tabular-nums text-muted-foreground',
+              children: cards.length
+            }),
+          runs.length > 0 &&
+            jsxs(Select, {
+              value: activeRunId,
+              onValueChange: v => {
+                setPickedRunId(v)
+                setSelectedCardId('')
+                setColOverrides({})
+              },
               children: [
+                jsx(SelectTrigger, {
+                  className: 'h-7 w-52 max-w-52 min-w-0 overflow-hidden text-xs [&>span]:min-w-0 [&>span]:flex-1 [&>span]:truncate [&>span]:text-left',
+                  children: jsx(SelectValue, { placeholder: '选择项目' })
+                }),
+                jsx(SelectContent, {
+                  children: runs.map(r => {
+                    const cnt = r.card_counts || { total: 0, done: 0 }
+                    return jsx(
+                      SelectItem,
+                      { key: r.id, value: r.id, children: `${r.title} (${cnt.done}/${cnt.total})` },
+                      r.id
+                    )
+                  })
+                })
+              ]
+            }),
+          run &&
+            jsx(Badge, {
+              variant: (PHASE_BADGE[run.phase] || PHASE_BADGE.planning).variant,
+              children: (PHASE_BADGE[run.phase] || { label: run.phase }).label
+            }),
+          tab === 'kanban' &&
+            run &&
+            jsx(SearchField, {
+              'aria-label': '筛选卡片',
+              placeholder: '筛选卡片…',
+              value: search,
+              onChange: setSearch,
+              containerClassName: 'w-36 sm:w-44'
+            }),
+          tab === 'kanban' &&
+            run &&
+            jsxs(Select, {
+              value: roleFilter,
+              onValueChange: setRoleFilter,
+              children: [
+                jsx(SelectTrigger, {
+                  className: 'h-7 w-28 min-w-0 text-xs',
+                  children: jsx(SelectValue, {})
+                }),
+                jsxs(SelectContent, {
+                  children: [
+                    jsx(SelectItem, { value: 'all', children: '全部角色' }, 'all'),
+                    jsx(SelectItem, { value: 'architect', children: 'A · 架构师' }, 'architect'),
+                    jsx(SelectItem, { value: 'researcher', children: 'R · 侦察员' }, 'researcher'),
+                    jsx(SelectItem, { value: 'frontend', children: 'F · UI / 前端' }, 'frontend'),
+                    jsx(SelectItem, { value: 'backend', children: 'B · 后端' }, 'backend'),
+                    jsx(SelectItem, { value: 'verifier', children: 'V · 审查测试' }, 'verifier')
+                  ]
+                })
+              ]
+            }),
+          jsxs('div', {
+            className: 'ml-auto flex flex-wrap items-center gap-1.5',
+            children: [
+              jsx(Tabs, {
+                value: tab,
+                onValueChange: setTab,
+                children: jsxs(TabsList, {
+                  className: 'h-7',
+                  children: [
+                    jsx(TabsTrigger, { value: 'kanban', className: 'h-5.5 px-2.5 text-xs', children: '看板' }),
+                    jsx(TabsTrigger, { value: 'contract', className: 'h-5.5 px-2.5 text-xs', children: '契约与合并' }),
+                    jsx(TabsTrigger, { value: 'feed', className: 'h-5.5 px-2.5 text-xs', children: `动态 (${messages.length})` }),
+                    jsx(TabsTrigger, { value: 'roles', className: 'h-5.5 px-2.5 text-xs', children: '角色' })
+                  ]
+                })
+              }),
+              run &&
                 jsx(SegmentedControl, {
                   sizing: 'content',
                   value: run.mode || 'collab',
@@ -1284,30 +1673,85 @@ function WarRoom({ ctx }) {
                     { id: 'goal', label: '目标' }
                   ]
                 }),
-                jsx(Badge, {
-                  variant: 'muted',
-                  children: `并发 ${activeCount}/${run.max_concurrent_workers} · $${Number(run.estimated_cost_usd || 0).toFixed(3)} / $${Number(run.max_run_cost_usd || 0).toFixed(2)}`
-                }),
+              run &&
                 run.mode !== 'audit' &&
-                  !run.plan_approved &&
-                  (cards.length === 0
-                    ? jsx(Badge, { variant: 'muted', children: '等待架构师拆解…' })
-                    : jsx(Button, {
-                        size: 'xs',
-                        disabled: approveMut.isPending,
-                        onClick: () => approveMut.mutate(),
-                        children: approveMut.isPending ? '提交中…' : '批准开干'
-                      })),
-                run.phase === 'paused'
-                  ? jsx(Button, { size: 'xs', variant: 'secondary', onClick: () => resumeMut.mutate(), children: '继续恢复' })
+                !run.plan_approved &&
+                cards.length > 0 &&
+                jsx(Button, {
+                  size: 'xs',
+                  disabled: approveMut.isPending,
+                  onClick: () => approveMut.mutate(),
+                  children: approveMut.isPending ? '提交中…' : '批准开干'
+                }),
+              run &&
+                (run.phase === 'paused'
+                  ? jsx(Button, { size: 'xs', variant: 'secondary', onClick: () => resumeMut.mutate(), children: '继续' })
                   : run.phase === 'running' &&
-                    jsx(Button, { size: 'xs', variant: 'ghost', onClick: () => pauseMut.mutate(), children: '暂停' })
-              ]
-            })
+                    jsx(Button, { size: 'xs', variant: 'ghost', onClick: () => pauseMut.mutate(), children: '暂停' })),
+              jsxs(Button, {
+                size: 'xs',
+                variant: chatOpen ? 'secondary' : 'ghost',
+                onClick: () => setChatToggle(!chatOpen),
+                children: [
+                  jsx(Codicon, { name: 'comment-discussion', size: '0.8rem' }),
+                  chatOpen ? '收起对话' : '架构师对话'
+                ]
+              }),
+              run &&
+                jsxs(Button, {
+                  size: 'xs',
+                  variant: 'outline',
+                  onClick: () => setNewCardOpen(true),
+                  children: [jsx(Codicon, { name: 'add', size: '0.75rem' }), '新建卡片']
+                }),
+              jsxs(Button, {
+                size: 'xs',
+                onClick: () => setNewRunOpen(true),
+                children: [jsx(Codicon, { name: 'add', size: '0.75rem' }), '新建项目']
+              })
+            ]
+          })
         ]
       }),
+      runs.length > 1 &&
+        jsxs('div', {
+          className: 'flex h-8 shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border/50 px-4',
+          children: [
+            runs.map(r => {
+              const cnt = r.card_counts || { total: 0, active: 0, done: 0, blocked: 0 }
+              const isSelected = r.id === activeRunId
+              const dotTone = cnt.blocked > 0 ? 'bad' : cnt.active > 0 || r.phase === 'running' ? 'good' : 'muted'
+              return jsxs(
+                Button,
+                {
+                  size: 'xs',
+                  variant: isSelected ? 'secondary' : 'ghost',
+                  className: 'h-6 max-w-52 shrink-0 gap-1.5 px-2 text-[0.6875rem]',
+                  onClick: () => {
+                    setPickedRunId(r.id)
+                    setSelectedCardId('')
+                    setColOverrides({})
+                  },
+                  children: [
+                    jsx(StatusDot, { tone: dotTone }),
+                    jsx('span', { className: 'truncate', children: r.title }),
+                    jsx('span', { className: 'tabular-nums text-muted-foreground', children: `${cnt.done}/${cnt.total}` })
+                  ]
+                },
+                r.id
+              )
+            }),
+            jsxs(Button, {
+              size: 'xs',
+              variant: 'ghost',
+              className: 'h-6 shrink-0 px-2 text-[0.6875rem] text-muted-foreground',
+              onClick: () => setNewRunOpen(true),
+              children: [jsx(Codicon, { name: 'add', size: '0.7rem' }), '新并行项目']
+            })
+          ]
+        }),
       jsxs('div', {
-        className: 'flex min-h-0 flex-1 overflow-hidden bg-background',
+        className: 'flex min-h-0 flex-1 overflow-hidden',
         children: [
           chatOpen &&
             jsx(ArchitectChatPane, {
@@ -1320,371 +1764,350 @@ function WarRoom({ ctx }) {
                 setTab('kanban')
               },
               onOpenExternal: openControllerSession,
-              onCollapse: () => setChatOpen(false),
+              onCollapse: () => setChatToggle(false),
               newRunTrigger
             }),
           jsxs('div', {
-            className: 'flex min-w-0 flex-1 flex-col overflow-hidden',
+            className: 'flex min-w-0 flex-1 overflow-hidden',
             children: [
-              jsxs('div', {
-                className: 'flex flex-wrap items-center justify-between gap-2 border-b border-border bg-background px-4 py-2',
-                children: [
-                  jsx(Tabs, {
-                    value: tab,
-                    onValueChange: setTab,
-                    children: jsxs(TabsList, {
-                      className: 'h-8',
+              tab === 'kanban' &&
+                (!run
+                  ? jsxs('div', {
+                      className: 'flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center',
                       children: [
-                        jsx(TabsTrigger, { value: 'kanban', className: 'h-6 px-3 text-xs', children: `实时进度 (${cards.length})` }),
-                        jsx(TabsTrigger, { value: 'contract', className: 'h-6 px-3 text-xs', children: `契约与合并 (${merges.length})` }),
-                        jsx(TabsTrigger, { value: 'feed', className: 'h-6 px-3 text-xs', children: `团队协作流 (${messages.length})` }),
-                        jsx(TabsTrigger, { value: 'roles', className: 'h-6 px-3 text-xs', children: `团队角色 (${roles.length || 5})` })
-                      ]
-                    })
-                  }),
-                  tab === 'kanban' &&
-                    run &&
-                    jsxs('div', {
-                      className: 'flex flex-wrap items-center gap-1',
-                      children: [
-                        ['all', 'architect', 'researcher', 'frontend', 'backend', 'verifier'].map(r =>
-                          jsx(
-                            Button,
-                            {
-                              size: 'xs',
-                              variant: roleFilter === r ? 'secondary' : 'ghost',
-                              onClick: () => setRoleFilter(r),
-                              children: r === 'all' ? '全部角色' : ROLE_META[r].badge
-                            },
-                            r
-                          )
-                        ),
-                        waveOptions.length > 1 &&
-                          ['all', ...waveOptions.map(String)].map(w =>
-                            jsx(
-                              Button,
-                              {
-                                size: 'xs',
-                                variant: waveFilter === w ? 'secondary' : 'ghost',
-                                onClick: () => setWaveFilter(w),
-                                children: w === 'all' ? '全波次' : `W${w}`
-                              },
-                              `w-${w}`
-                            )
-                          )
-                      ]
-                    })
-                ]
-              }),
-              jsxs('div', {
-                className: 'flex min-h-0 flex-1 overflow-hidden bg-background',
-                children: [
-                  tab === 'kanban' &&
-                    (!run
-                      ? jsxs('div', {
-                          className: 'flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center',
+                        jsx(EmptyState, {
+                          title: '还没有运行中的 Swarm 项目',
+                          description: '点击右上角「+ 新建项目」创建并行的 Swarm 任务板，或直接在左侧架构师对话面板输入目标开始。'
+                        }),
+                        jsxs('div', {
+                          className: 'flex items-center gap-2',
                           children: [
-                            jsx(EmptyState, {
-                              title: '在左侧直接向架构师下达研发或审查目标',
-                              description: '无需切回聊天页，在左侧选择「审查 / 协作 / 目标」模式并输入需求与项目目录，任务拆解与并发进度会在这里实时呈现。'
+                            jsxs(Button, {
+                              size: 'sm',
+                              onClick: () => setNewRunOpen(true),
+                              children: [jsx(Codicon, { name: 'add', size: '0.8rem' }), '新建 Swarm 项目']
                             }),
                             !chatOpen &&
                               jsx(Button, {
                                 size: 'sm',
-                                onClick: () => setChatOpen(true),
-                                children: '展开架构师对话面板'
+                                variant: 'outline',
+                                onClick: () => setChatToggle(true),
+                                children: '展开架构师对话'
                               })
                           ]
                         })
-                      : jsx('div', {
-                          className: 'flex min-h-0 flex-1 gap-2.5 overflow-x-auto px-4 py-3',
-                          children: COLUMNS.map(col => {
-                            const colCards = filteredCards.filter(c =>
-                              col.id === 'blocked' ? c.status === 'blocked' || c.status === 'interrupted' : c.status === col.id
-                            )
-                            const override = colOverrides[col.id]
-                            const isCollapsed = override ? override === 'collapsed' : colCards.length === 0
+                      ]
+                    })
+                  : jsx('div', {
+                      className: 'flex min-h-0 flex-1 gap-2 overflow-x-auto px-4 pt-3 pb-3',
+                      children: COLUMNS.map(col => {
+                        const colCards = filteredCards.filter(c =>
+                          col.id === 'blocked' ? c.status === 'blocked' || c.status === 'interrupted' : c.status === col.id
+                        )
+                        const override = colOverrides[col.id]
+                        const autoCollapsed = boardHasWork && colCards.length === 0
+                        const isCollapsed = override ? override === 'collapsed' : autoCollapsed
 
-                            if (isCollapsed) {
-                              return jsxs(
-                                'button',
-                                {
-                                  type: 'button',
-                                  onClick: () => toggleColumn(col.id, true),
-                                  title: `展开「${col.title}」`,
-                                  className: 'flex h-full w-9 shrink-0 flex-col items-center gap-2 rounded-lg border border-border/60 bg-muted/30 p-2 transition-colors hover:bg-muted/60',
-                                  children: [
-                                    jsx('span', { className: 'grid h-5 shrink-0 place-items-center', children: jsx('span', { className: 'size-1.5 rounded-full', style: { backgroundColor: col.dotColor } }) }),
-                                    jsx('span', {
-                                      className: 'text-[0.6875rem] font-medium tracking-wide text-muted-foreground [writing-mode:vertical-rl]',
-                                      children: col.title
-                                    }),
-                                    colCards.length > 0 &&
-                                      jsx('span', { className: 'text-[0.625rem] tabular-nums text-muted-foreground/80', children: colCards.length })
-                                  ]
-                                },
-                                col.id
-                              )
-                            }
+                        if (isCollapsed) {
+                          return jsxs(
+                            'button',
+                            {
+                              type: 'button',
+                              onClick: () => toggleColumn(col.id, true),
+                              title: `展开「${col.title}」`,
+                              className: 'flex h-full w-8 shrink-0 flex-col items-center gap-1.5 rounded-lg bg-[color-mix(in_srgb,var(--ui-bg-quinary,var(--muted))_55%,transparent)] p-2 transition-colors hover:bg-(--ui-bg-quinary,var(--muted))',
+                              children: [
+                                jsx('span', {
+                                  className: 'grid h-5 shrink-0 place-items-center',
+                                  children: jsx('span', { className: 'size-1.5 rounded-full', style: { backgroundColor: col.color } })
+                                }),
+                                jsx('span', {
+                                  className: 'text-[0.6875rem] font-medium tracking-wide text-(--ui-text-tertiary,var(--muted-foreground)) [writing-mode:vertical-rl]',
+                                  children: col.title
+                                }),
+                                colCards.length > 0 &&
+                                  jsx('span', { className: 'text-[0.625rem] tabular-nums text-(--ui-text-quaternary,var(--muted-foreground))', children: colCards.length })
+                              ]
+                            },
+                            col.id
+                          )
+                        }
 
-                            return jsxs(
-                              'div',
-                              {
-                                className: 'group/col flex h-full min-w-60 flex-1 flex-col rounded-lg border border-border/70 bg-muted/35 p-2 transition-colors',
-                                children: [
-                                  jsxs('div', {
-                                    className: 'mb-2 flex h-5 items-center gap-1.5 px-1',
-                                    children: [
-                                      jsx('span', { className: 'size-1.5 shrink-0 rounded-full', style: { backgroundColor: col.dotColor } }),
-                                      jsx('span', { className: 'truncate text-[0.6875rem] font-medium text-muted-foreground', children: col.title }),
-                                      jsx('span', { className: 'text-[0.625rem] tabular-nums text-muted-foreground/80', children: colCards.length }),
-                                      jsx(Button, {
-                                        size: 'xs',
-                                        variant: 'ghost',
-                                        className: 'ml-auto h-5 px-1.5 text-[0.625rem] text-muted-foreground opacity-0 group-hover/col:opacity-100 focus-visible:opacity-100',
-                                        onClick: () => toggleColumn(col.id, false),
-                                        children: '折叠'
-                                      })
-                                    ]
-                                  }),
-                                  jsx(ScrollArea, {
-                                    className: 'min-h-0 flex-1',
-                                    children: jsxs('div', {
-                                      className: 'flex flex-col gap-2 pr-0.5',
-                                      children: colCards.length
-                                        ? colCards.map(card => {
-                                            const subKey = card.verifier_subagent_id || card.subagent_id
-                                            return jsx(
-                                              CardTile,
-                                              {
-                                                card,
-                                                liveInfo: subKey ? liveBySubId[subKey] : null,
-                                                isStalled: stalledSet.has(card.id),
-                                                selected: selectedCardId === card.id,
-                                                onSelect: c => setSelectedCardId(c.id)
-                                              },
-                                              card.id
-                                            )
-                                          })
-                                        : [
-                                            jsx(
-                                              'div',
-                                              {
-                                                className: 'py-6 text-center text-[0.6875rem] text-muted-foreground/70',
-                                                children: '暂无任务'
-                                              },
-                                              'empty'
-                                            )
-                                          ]
-                                    })
-                                  })
-                                ]
-                              },
-                              col.id
-                            )
-                          })
-                        })),
-                  tab === 'contract' &&
-                    jsx(ScrollArea, {
-                      className: 'min-h-0 flex-1 px-5 py-4',
-                      children: !run
-                        ? jsx(EmptyState, { title: '暂无进行中的任务', description: '在左侧对话或聊天里发起任务后，架构师锁定的范围契约与合并状态会显示在这里。' })
-                        : jsxs('div', {
-                            className: 'mx-auto flex max-w-4xl flex-col gap-4 text-xs',
+                        return jsxs(
+                          'div',
+                          {
+                            className: 'group/col flex h-full w-64 shrink-0 flex-col rounded-lg bg-[color-mix(in_srgb,var(--ui-bg-quinary,var(--muted))_55%,transparent)] p-2 transition-colors',
                             children: [
-                              jsxs('div', {
-                                className: 'flex flex-col gap-1.5',
+                              jsxs('header', {
+                                className: 'mb-1.5 flex h-5 shrink-0 items-center gap-1.5 px-1',
                                 children: [
-                                  jsx('div', { className: 'font-semibold text-foreground', children: '已锁定接口契约与目录分工' }),
-                                  jsx('div', {
-                                    className: 'rounded-lg border border-border bg-card p-3 shadow-xs',
-                                    children: run.contract_md
-                                      ? jsx(MarkdownBox, { text: run.contract_md })
-                                      : jsx('span', { className: 'text-muted-foreground', children: run.mode === 'audit' ? '当前为只读审查模式，无需重型契约即可派发只读侦察任务。' : '架构师尚未锁定接口契约。' })
+                                  jsx('span', { className: 'size-1.5 shrink-0 rounded-full', style: { backgroundColor: col.color } }),
+                                  jsx('span', { className: 'truncate text-[0.6875rem] font-medium text-(--ui-text-tertiary,var(--muted-foreground))', children: col.title }),
+                                  jsx('span', { className: 'text-[0.625rem] tabular-nums text-(--ui-text-quaternary,var(--muted-foreground))', children: colCards.length }),
+                                  jsx('button', {
+                                    type: 'button',
+                                    title: `折叠「${col.title}」`,
+                                    className: 'ml-auto grid size-5 place-items-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background/60 hover:text-foreground focus-visible:opacity-100 group-hover/col:opacity-100',
+                                    onClick: () => toggleColumn(col.id, false),
+                                    children: jsx(Codicon, { name: 'chevron-left', size: '0.75rem' })
                                   })
                                 ]
                               }),
                               jsxs('div', {
-                                className: 'flex flex-col gap-1.5',
+                                className: 'relative flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto',
                                 children: [
-                                  jsx('div', { className: 'font-semibold text-foreground', children: '验收标准命令清单' }),
-                                  run.dod_commands && run.dod_commands.length > 0
-                                    ? jsxs('div', {
-                                        className: 'flex flex-col gap-1',
-                                        children: run.dod_commands.map((cmd, idx) =>
-                                          jsx(
-                                            'div',
-                                            {
-                                              className: 'rounded-md border border-border bg-card px-3 py-1.5 font-mono text-[0.6875rem]',
-                                              children: cmd
-                                            },
-                                            idx
-                                          )
+                                  col.id === 'contract' &&
+                                    jsx('button', {
+                                      type: 'button',
+                                      title: '在此列添加并行任务卡',
+                                      onClick: () => setNewCardOpen(true),
+                                      className: 'flex shrink-0 items-center justify-center rounded-md border border-dashed border-(--ui-stroke-secondary,var(--border)) py-1.5 text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground',
+                                      children: jsx(Codicon, { name: 'add', size: '0.8rem' })
+                                    }),
+                                  colCards.length > 0
+                                    ? colCards.map(card => {
+                                        const subKey = card.verifier_subagent_id || card.subagent_id
+                                        return jsx(
+                                          CardTile,
+                                          {
+                                            card,
+                                            liveInfo: subKey ? liveBySubId[subKey] : null,
+                                            isStalled: stalledSet.has(card.id),
+                                            selected: selectedCardId === card.id,
+                                            onSelect: c => setSelectedCardId(c.id)
+                                          },
+                                          card.id
                                         )
                                       })
-                                    : jsx('div', { className: 'text-muted-foreground', children: '未指定自动化验收命令。' })
-                                ]
-                              }),
-                              jsxs('div', {
-                                className: 'flex flex-col gap-1.5',
-                                children: [
-                                  jsx('div', { className: 'font-semibold text-foreground', children: `分支合并队列 (${merges.length})` }),
-                                  merges.length === 0
-                                    ? jsx('div', { className: 'text-muted-foreground', children: run.mode === 'audit' ? '只读审查模式不修改代码，无待合并分支。' : '暂无待合并分支，审查通过后会自动入队合并。' })
-                                    : jsxs('div', {
-                                        className: 'flex flex-col gap-2',
-                                        children: merges.map(mq => {
-                                          const mb = MERGE_BADGE[mq.status] || { label: mq.status, variant: 'muted' }
-                                          const canRetry = mq.status === 'conflict' || mq.status === 'failed'
-                                          return jsxs(
-                                            'div',
-                                            {
-                                              className: 'flex flex-col gap-1 rounded-md border border-border bg-card p-3 shadow-xs',
-                                              children: [
-                                                jsxs('div', {
-                                                  className: 'flex items-center justify-between gap-2',
-                                                  children: [
-                                                    jsxs('div', {
-                                                      className: 'flex items-center gap-2',
-                                                      children: [
-                                                        jsx(Badge, { variant: mb.variant, children: mb.label }),
-                                                        jsx('span', { className: 'font-mono text-[0.6875rem]', children: mq.branch })
-                                                      ]
-                                                    }),
-                                                    canRetry &&
-                                                      jsx(Button, {
-                                                        size: 'xs',
-                                                        variant: 'secondary',
-                                                        disabled: retryMergeMut.isPending,
-                                                        onClick: () => retryMergeMut.mutate(mq.id),
-                                                        children: '重试合并'
-                                                      })
-                                                  ]
-                                                }),
-                                                mq.detail &&
-                                                  jsx('div', { className: 'text-[0.6875rem] text-muted-foreground', children: mq.detail })
-                                              ]
-                                            },
-                                            mq.id
-                                          )
-                                        })
+                                    : col.id !== 'contract' &&
+                                      jsx('div', {
+                                        className: 'pointer-events-none flex flex-1 items-center justify-center text-[0.6875rem] text-(--ui-text-quaternary,var(--muted-foreground))',
+                                        children: '空'
                                       })
                                 ]
                               })
                             ]
-                          })
-                    }),
-                  tab === 'feed' &&
-                    jsx(ScrollArea, {
-                      className: 'min-h-0 flex-1 px-5 py-4',
-                      children: messages.length === 0
-                        ? jsx(EmptyState, { title: '暂无团队消息', description: '任务派发、契约锁定、审查打回与阻塞提醒都会按时间留痕在这里。' })
-                        : jsxs('div', {
-                            className: 'mx-auto flex max-w-4xl flex-col gap-2',
-                            children: messages.map(m =>
-                              jsxs(
-                                'div',
-                                {
-                                  className: 'rounded-md border border-border bg-card p-3 text-xs shadow-xs',
-                                  children: [
-                                    jsxs('div', {
-                                      className: 'mb-1 flex items-center justify-between gap-2',
-                                      children: [
-                                        jsxs('div', {
-                                          className: 'flex items-center gap-1.5',
+                          },
+                          col.id
+                        )
+                      })
+                    })),
+              tab === 'contract' &&
+                jsx(ScrollArea, {
+                  className: 'min-h-0 flex-1 px-5 py-4',
+                  children: !run
+                    ? jsx(EmptyState, { title: '暂无进行中的项目', description: '新建项目后，架构师锁定的范围契约与合并队列会显示在这里。' })
+                    : jsxs('div', {
+                        className: 'mx-auto flex max-w-4xl flex-col gap-4 text-xs',
+                        children: [
+                          jsxs('div', {
+                            className: 'flex flex-col gap-1.5',
+                            children: [
+                              jsx('div', { className: 'font-semibold text-foreground', children: '已锁定接口契约与目录分工' }),
+                              jsx('div', {
+                                className: 'rounded-lg border border-border bg-card p-3 shadow-xs',
+                                children: run.contract_md
+                                  ? jsx(MarkdownBox, { text: run.contract_md })
+                                  : jsx('span', { className: 'text-muted-foreground', children: run.mode === 'audit' ? '当前为只读审查模式，无需重型契约即可直接派发侦察任务。' : '架构师尚未锁定接口契约。' })
+                              })
+                            ]
+                          }),
+                          jsxs('div', {
+                            className: 'flex flex-col gap-1.5',
+                            children: [
+                              jsx('div', { className: 'font-semibold text-foreground', children: '验收标准命令清单' }),
+                              run.dod_commands && run.dod_commands.length > 0
+                                ? jsxs('div', {
+                                    className: 'flex flex-col gap-1',
+                                    children: run.dod_commands.map((cmd, idx) =>
+                                      jsx(
+                                        'div',
+                                        {
+                                          className: 'rounded-md border border-border bg-card px-3 py-1.5 font-mono text-[0.6875rem]',
+                                          children: cmd
+                                        },
+                                        idx
+                                      )
+                                    )
+                                  })
+                                : jsx('div', { className: 'text-muted-foreground', children: '未指定自动化验收命令。' })
+                            ]
+                          }),
+                          jsxs('div', {
+                            className: 'flex flex-col gap-1.5',
+                            children: [
+                              jsx('div', { className: 'font-semibold text-foreground', children: `分支合并队列 (${merges.length})` }),
+                              merges.length === 0
+                                ? jsx('div', { className: 'text-muted-foreground', children: run.mode === 'audit' ? '只读审查模式不修改代码，无待合并分支。' : '暂无待合并分支，审查通过后会自动入队合并。' })
+                                : jsxs('div', {
+                                    className: 'flex flex-col gap-2',
+                                    children: merges.map(mq => {
+                                      const mb = MERGE_BADGE[mq.status] || { label: mq.status, variant: 'muted' }
+                                      const canRetry = mq.status === 'conflict' || mq.status === 'failed'
+                                      return jsxs(
+                                        'div',
+                                        {
+                                          className: 'flex flex-col gap-1 rounded-md border border-border bg-card p-3 shadow-xs',
                                           children: [
-                                            jsx(Badge, {
-                                              variant: m.kind === 'blocker' ? 'destructive' : m.kind === 'contract' ? 'default' : 'muted',
-                                              children: m.kind
+                                            jsxs('div', {
+                                              className: 'flex items-center justify-between gap-2',
+                                              children: [
+                                                jsxs('div', {
+                                                  className: 'flex items-center gap-2',
+                                                  children: [
+                                                    jsx(Badge, { variant: mb.variant, children: mb.label }),
+                                                    jsx('span', { className: 'font-mono text-[0.6875rem]', children: mq.branch })
+                                                  ]
+                                                }),
+                                                canRetry &&
+                                                  jsx(Button, {
+                                                    size: 'xs',
+                                                    variant: 'secondary',
+                                                    disabled: retryMergeMut.isPending,
+                                                    onClick: () => retryMergeMut.mutate(mq.id),
+                                                    children: '重试合并'
+                                                  })
+                                              ]
                                             }),
-                                            jsx('span', { className: 'font-semibold text-foreground', children: `@${m.author}` })
+                                            mq.detail &&
+                                              jsx('div', { className: 'text-[0.6875rem] text-muted-foreground', children: mq.detail })
                                           ]
-                                        }),
-                                        m.card_id && jsx('span', { className: 'font-mono text-[0.625rem] text-muted-foreground', children: m.card_id })
-                                      ]
-                                    }),
-                                    jsx(MarkdownBox, { text: m.body })
-                                  ]
-                                },
-                                m.seq
-                              )
-                            )
+                                        },
+                                        mq.id
+                                      )
+                                    })
+                                  })
+                            ]
                           })
-                    }),
-                  tab === 'roles' &&
-                    jsx(ScrollArea, {
-                      className: 'min-h-0 flex-1 px-5 py-4',
-                      children: jsxs('div', {
-                        className: 'mx-auto grid max-w-5xl grid-cols-1 gap-3 md:grid-cols-2',
-                        children: roles.map(r => {
-                          const skills = extractSkillLabels(r.skill_routing)
-                          const modelText = r.model
-                            ? `${r.provider ? `${r.provider} / ` : ''}${r.model}`
-                            : '跟随当前主模型'
-                          return jsxs(
+                        ]
+                      })
+                }),
+              tab === 'feed' &&
+                jsx(ScrollArea, {
+                  className: 'min-h-0 flex-1 px-5 py-4',
+                  children: messages.length === 0
+                    ? jsx(EmptyState, { title: '暂无团队消息', description: '任务派发、契约锁定、审查打回与阻塞提醒都会按时间留痕在这里。' })
+                    : jsxs('div', {
+                        className: 'mx-auto flex max-w-4xl flex-col gap-2',
+                        children: messages.map(m =>
+                          jsxs(
                             'div',
                             {
-                              className: 'flex flex-col gap-2.5 rounded-lg border border-border bg-card p-4 text-xs shadow-xs',
+                              className: 'rounded-md border border-border bg-card p-3 text-xs shadow-xs',
                               children: [
                                 jsxs('div', {
-                                  className: 'flex items-center justify-between gap-2',
+                                  className: 'mb-1 flex items-center justify-between gap-2',
                                   children: [
                                     jsxs('div', {
-                                      className: 'flex items-center gap-2',
+                                      className: 'flex items-center gap-1.5',
                                       children: [
-                                        jsx(Badge, { variant: 'default', children: r.badge }),
-                                        jsx('span', { className: 'text-sm font-semibold text-foreground', children: r.title })
+                                        jsx(Badge, {
+                                          variant: m.kind === 'blocker' ? 'destructive' : m.kind === 'contract' ? 'default' : 'muted',
+                                          children: m.kind
+                                        }),
+                                        jsx('span', { className: 'font-semibold text-foreground', children: `@${m.author}` })
                                       ]
                                     }),
-                                    jsx(Badge, {
-                                      variant: r.stateless ? 'muted' : 'success',
-                                      children: r.stateless ? '无状态专注干活' : '主控保留长期记忆'
-                                    })
+                                    m.card_id && jsx('span', { className: 'font-mono text-[0.625rem] text-muted-foreground', children: m.card_id })
                                   ]
                                 }),
-                                jsx('div', { className: 'text-xs leading-relaxed text-muted-foreground', children: r.description }),
-                                jsxs('div', {
-                                  className: 'flex flex-wrap items-center gap-1.5',
-                                  children: skills.map(label =>
-                                    jsx(Badge, { key: label, variant: 'muted', children: label }, label)
-                                  )
-                                }),
-                                jsxs('div', {
-                                  className: 'flex items-center justify-between border-t border-border pt-2 text-[0.6875rem]',
-                                  children: [
-                                    jsx('span', { className: 'text-muted-foreground', children: `当前模型：${modelText}` }),
-                                    jsx(Button, {
-                                      size: 'xs',
-                                      variant: 'ghost',
-                                      onClick: () => host.navigate('/settings'),
-                                      children: '调整模型'
-                                    })
-                                  ]
-                                })
+                                jsx(MarkdownBox, { text: m.body })
                               ]
                             },
-                            r.id
+                            m.seq
                           )
-                        })
+                        )
                       })
-                    }),
-                  tab === 'kanban' &&
-                    selectedCard &&
-                    jsx(CardDetailDrawer, {
-                      ctx,
-                      runId: activeRunId,
-                      card: selectedCard,
-                      liveInfo: (selectedCard.verifier_subagent_id || selectedCard.subagent_id)
-                        ? liveBySubId[selectedCard.verifier_subagent_id || selectedCard.subagent_id]
-                        : null,
-                      runtimeSid,
-                      onClose: () => setSelectedCardId('')
+                }),
+              tab === 'roles' &&
+                jsx(ScrollArea, {
+                  className: 'min-h-0 flex-1 px-5 py-4',
+                  children: jsxs('div', {
+                    className: 'mx-auto grid max-w-5xl grid-cols-1 gap-3 md:grid-cols-2',
+                    children: roles.map(r => {
+                      const skills = extractSkillLabels(r.skill_routing)
+                      const modelText = r.model
+                        ? `${r.provider ? `${r.provider} / ` : ''}${r.model}`
+                        : '跟随当前主模型'
+                      return jsxs(
+                        'div',
+                        {
+                          className: 'flex flex-col gap-2.5 rounded-lg border border-border bg-card p-4 text-xs shadow-xs',
+                          children: [
+                            jsxs('div', {
+                              className: 'flex items-center justify-between gap-2',
+                              children: [
+                                jsxs('div', {
+                                  className: 'flex items-center gap-2',
+                                  children: [
+                                    jsx(Badge, { variant: 'default', children: r.badge }),
+                                    jsx('span', { className: 'text-sm font-semibold text-foreground', children: r.title })
+                                  ]
+                                }),
+                                jsx(Badge, {
+                                  variant: r.stateless ? 'muted' : 'success',
+                                  children: r.stateless ? '无状态专注干活' : '主控保留长期记忆'
+                                })
+                              ]
+                            }),
+                            jsx('div', { className: 'text-xs leading-relaxed text-muted-foreground', children: r.description }),
+                            jsxs('div', {
+                              className: 'flex flex-wrap items-center gap-1.5',
+                              children: skills.map(label =>
+                                jsx(Badge, { key: label, variant: 'muted', children: label }, label)
+                              )
+                            }),
+                            jsxs('div', {
+                              className: 'flex items-center justify-between border-t border-border pt-2 text-[0.6875rem]',
+                              children: [
+                                jsx('span', { className: 'text-muted-foreground', children: `当前模型：${modelText}` }),
+                                jsx(Button, {
+                                  size: 'xs',
+                                  variant: 'ghost',
+                                  onClick: () => host.navigate('/settings'),
+                                  children: '调整模型'
+                                })
+                              ]
+                            })
+                          ]
+                        },
+                        r.id
+                      )
                     })
-                ]
-              })
+                  })
+                }),
+              tab === 'kanban' &&
+                selectedCard &&
+                jsx(CardDetailDrawer, {
+                  ctx,
+                  runId: activeRunId,
+                  card: selectedCard,
+                  liveInfo: (selectedCard.verifier_subagent_id || selectedCard.subagent_id)
+                    ? liveBySubId[selectedCard.verifier_subagent_id || selectedCard.subagent_id]
+                    : null,
+                  runtimeSid,
+                  onClose: () => setSelectedCardId('')
+                })
             ]
           })
         ]
+      }),
+      jsx(NewCardDialog, {
+        ctx,
+        open: newCardOpen,
+        onClose: () => setNewCardOpen(false),
+        run
+      }),
+      jsx(NewRunDialog, {
+        ctx,
+        open: newRunOpen,
+        onClose: () => setNewRunOpen(false),
+        onCreated: id => {
+          setPickedRunId(id)
+          setSelectedCardId('')
+          setColOverrides({})
+          setTab('kanban')
+        }
       })
     ]
   })

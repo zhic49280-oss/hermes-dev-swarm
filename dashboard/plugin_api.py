@@ -112,15 +112,25 @@ class ReplyBody(BaseModel):
     reply: str = Field(..., min_length=1, max_length=4000)
 
 
+class CreateCardBody(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    goal: str = Field(default="", max_length=8000)
+    role: str = Field(default="researcher", pattern="^(architect|researcher|frontend|backend|verifier)$")
+    wave: int = Field(default=1, ge=0, le=20)
+    ui_mode: str = Field(default="app", pattern="^(app|prototype)$")
+    ownership: list[str] = Field(default_factory=list)
+    auto_wake: bool = False
+
+
 @router.get("/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "plugin": "dev-swarm", "version": "0.4.0"}
+    return {"ok": True, "plugin": "dev-swarm", "version": "0.5.0"}
 
 
 @router.get("/runs")
 def list_runs() -> dict[str, Any]:
     db, _, _ = _get_runtime()
-    return {"ok": True, "runs": db.list_runs()}
+    return {"ok": True, "runs": db.list_runs_with_counts()}
 
 
 @router.post("/runs")
@@ -281,6 +291,64 @@ def resume_run(run_id: str) -> dict[str, Any]:
     )
     _broadcast_updated(run_id, "run.resumed", orch)
     return {"ok": True, "run": updated, "requeued": requeued, "woke_controller": woke}
+
+
+@router.post("/runs/{run_id}/cards")
+def create_card_endpoint(run_id: str, body: CreateCardBody) -> dict[str, Any]:
+    db, orch, _ = _get_runtime()
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+
+    title = body.title.strip()
+    goal = body.goal.strip() or title
+    card = db.create_card(
+        run_id=run_id,
+        role=body.role,
+        title=title,
+        goal=goal,
+        wave=body.wave,
+        stage="develop",
+        ui_mode=body.ui_mode,
+        ownership=[p.strip() for p in body.ownership if str(p).strip()],
+        status="contract",
+    )
+    db.post_message(
+        run_id=run_id,
+        card_id=card["id"],
+        author="human",
+        kind="assignment",
+        body=f"Added card `{card['id']}` ([{card['role']}] W{card['wave']}): {title}",
+    )
+    woke = False
+    if body.auto_wake and run["phase"] == "running" and run.get("controller_session_key"):
+        woke = _wake_controller(
+            orch,
+            run,
+            f"Human added card {card['id']} ({title}, role={card['role']}, wave={card['wave']}) to run {run_id}. Inspect and call devswarm_dispatch_wave(run_id='{run_id}', wave={card['wave']}) when ready.",
+        )
+    _broadcast_updated(run_id, "card.created", orch)
+    return {"ok": True, "card": card, "woke_controller": woke}
+
+
+@router.delete("/runs/{run_id}/cards/{card_id}")
+def delete_card_endpoint(run_id: str, card_id: str) -> dict[str, Any]:
+    db, orch, _ = _get_runtime()
+    run = db.get_run(run_id)
+    card = db.get_card(card_id)
+    if not run or not card or card["run_id"] != run_id:
+        raise HTTPException(status_code=404, detail="Run or card not found")
+
+    deleted = db.delete_card(card_id)
+    if deleted:
+        db.post_message(
+            run_id=run_id,
+            author="human",
+            kind="system",
+            body=f"Removed card `{card_id}` ({card['title']}).",
+        )
+        _broadcast_updated(run_id, "card.deleted", orch)
+    return {"ok": True, "deleted": card_id if deleted else ""}
 
 
 @router.post("/runs/{run_id}/cards/{card_id}/reply")
