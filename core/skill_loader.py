@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from roles.registry import get_role
+from ..roles.registry import get_role
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 ROLE_SKILLS_DIR = PLUGIN_ROOT / "role_skills"
