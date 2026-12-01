@@ -1,16 +1,15 @@
 /**
- * Dev Swarm — Native Hermes Desktop War Room Plugin (v0.5).
+ * Dev Swarm — Native Hermes Desktop War Room Plugin (v0.6).
  *
  * Plain ESM (zero-build, no JSX syntax): imports strictly `@hermes/plugin-sdk`,
  * `react`, and `react/jsx-runtime`.
  *
- * Designed to match Hermes native Kanban (`apps/desktop/src/plugins/kanban`):
- *   - Clean single-row header + coexisting multi-run tab strip
- *   - Fixed 256px (`w-64 shrink-0`) columns + auto-collapsing empty vertical rails
- *   - Native card anatomy (left status stripe, 2-line title, 2-line clean excerpt,
- *     role chip & short-ID footer) + dashed `+` card creation
- *   - Slide-in / collapsible live Architect Chat pane (`ArchitectChatPane`)
- *   - Native `Dialog` modals for creating concurrent Swarm runs & parallel task cards
+ * Native Kanban fidelity + multi-agent orchestration:
+ *   - Borderless `DropdownMenu` run switcher projected via `WorkspacePageHeaderControl`
+ *   - Fixed 256px (`w-64 shrink-0`) columns + auto-collapsing vertical empty rails
+ *   - Native card anatomy + dashed `+` card creation + multi-run tab strip
+ *   - Persistent collapsible Architect Chat pane (`ctx.storage`), clean user prompts,
+ *     default-collapsed tool-call groups (`ToolGroupRow`), and inflight session resume
  */
 
 import {
@@ -22,6 +21,11 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
   EmptyState,
   GlyphSpinner,
   Input,
@@ -44,6 +48,7 @@ import {
   TabsList,
   TabsTrigger,
   Textarea,
+  WorkspacePageHeaderControl,
   haptic,
   host,
   useMutation,
@@ -160,6 +165,34 @@ function plainPreview(raw) {
     .trim()
 }
 
+function stripSwarmEnvelope(raw) {
+  const txt = String(raw || '').trim()
+  if (!txt.startsWith('[Dev Swarm Run:')) return txt
+  const idx = txt.indexOf('\n\n')
+  if (idx >= 0) {
+    const body = txt.slice(idx + 2).trim()
+    if (body) return body
+  }
+  const lines = txt.split('\n')
+  if (lines.length > 2) return lines.slice(2).join('\n').trim() || txt
+  return txt
+}
+
+function buildArchitectEnvelope(run, storedSid, userGoal) {
+  const repoHint = run.repo_path ? ` | repo_path: ${run.repo_path}` : ''
+  const sidHint = storedSid ? ` | controller_session_key: ${storedSid}` : ''
+  const delegationRule =
+    '严格分工协议：严禁由架构师本人执行大量 read_file / terminal / browser_exec 逐个扫库或审查！' +
+    '请第一时间通过 devswarm_lock_contract 创建只读侦察卡 (role="researcher") 并调用 devswarm_dispatch_wave 派发给子智能体并行分析，让任务卡实时呈现在右侧看板上。'
+  const modeHint =
+    run.mode === 'audit'
+      ? '只读审查模式（audit）：直接派发 researcher/verifier 只读卡片，待波次完成后汇总报告，无需重型契约或代码修改。'
+      : run.mode === 'goal'
+        ? '目标模式（goal）：先派发 Wave 0 侦察卡，随后锁定契约与分工，按波次全自动推进并核验 DoD。'
+        : '协作模式（collab）：请在派发 Wave 0 侦察卡的同时，先简明提出 2~3 个关键澄清问题与我对齐目标、优先级与边界，待确认后再派发编码波次。'
+  return `[Dev Swarm Run: ${run.id} | mode: ${run.mode}${repoHint}${sidHint}]\n${delegationRule}${modeHint}\n\n${userGoal}`
+}
+
 function extractSkillLabels(skillRouting) {
   const seen = new Set()
   const out = []
@@ -196,20 +229,60 @@ function parseSwarmInput(rawText, selectedMode) {
   return { mode, goal }
 }
 
-function normalizeHistoryMessages(rawMsgs) {
+function normalizeResumeState(res) {
+  const rawMsgs = Array.isArray(res?.messages) ? res.messages : []
   const normalized = []
-  if (!Array.isArray(rawMsgs)) return normalized
   for (let i = 0; i < rawMsgs.length; i++) {
     const m = rawMsgs[i]
     if (!m) continue
-    if (m.role === 'user' || m.role === 'assistant') {
+    if (m.role === 'user') {
+      const clean = stripSwarmEnvelope(m.text || m.content || '')
+      if (clean) normalized.push({ id: `m-${i}-${m.row_id || i}`, role: 'user', text: clean })
+    } else if (m.role === 'assistant') {
       const txt = String(m.text || m.content || '').trim()
-      if (txt) normalized.push({ id: `m-${i}-${m.row_id || i}`, role: m.role, text: txt })
+      if (txt) normalized.push({ id: `m-${i}-${m.row_id || i}`, role: 'assistant', text: txt })
     } else if (m.role === 'tool' && m.name) {
       normalized.push({ id: `t-${i}`, role: 'tool', name: m.name, context: m.context || '' })
     }
   }
-  return normalized
+
+  const inflight = res && typeof res.inflight === 'object' ? res.inflight : null
+  let inflightAssistant = ''
+  if (inflight) {
+    const inflightUser = stripSwarmEnvelope(inflight.user || '')
+    if (inflightUser) {
+      const hasSameUser = normalized.some(m => m.role === 'user' && m.text === inflightUser)
+      if (!hasSameUser) {
+        normalized.push({ id: `inf-u-${normalized.length}`, role: 'user', text: inflightUser })
+      }
+    }
+    inflightAssistant = String(inflight.assistant || '').trim()
+  }
+
+  return {
+    messages: normalized,
+    inflightAssistant,
+    running: Boolean(res?.running)
+  }
+}
+
+function groupChatItems(messages) {
+  const items = []
+  let currentGroup = null
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]
+    if (m.role === 'tool') {
+      if (!currentGroup) {
+        currentGroup = { type: 'tool_group', id: `tg-${m.id || i}`, tools: [] }
+        items.push(currentGroup)
+      }
+      currentGroup.tools.push(m)
+    } else {
+      currentGroup = null
+      items.push({ type: 'message', id: m.id, message: m })
+    }
+  }
+  return items
 }
 
 function openControllerSession(sessionKey) {
@@ -219,6 +292,13 @@ function openControllerSession(sessionKey) {
     return
   }
   host.navigate('/')
+}
+
+function HeaderControl({ id, children }) {
+  if (typeof WorkspacePageHeaderControl === 'function') {
+    return jsx(WorkspacePageHeaderControl, { id, children })
+  }
+  return children
 }
 
 function MarkdownBox({ text, className = '' }) {
@@ -237,6 +317,49 @@ function MarkdownBox({ text, className = '' }) {
     })
   }
   return jsx('div', { className: `whitespace-pre-wrap break-words ${className}`, children: value })
+}
+
+function ToolGroupRow({ group }) {
+  const [open, setOpen] = useState(false)
+  const count = group.tools.length
+  const latest = group.tools[count - 1]
+  const latestLabel = latest
+    ? `${latest.name}${latest.context ? ` · ${latest.context}` : ''}`
+    : ''
+
+  return jsxs('div', {
+    className: 'rounded-md border border-border/60 bg-muted/35 text-[0.6875rem] text-muted-foreground',
+    children: [
+      jsxs('button', {
+        type: 'button',
+        onClick: () => setOpen(v => !v),
+        className: 'flex w-full min-w-0 items-center gap-1.5 px-2.5 py-1.5 text-left transition-colors hover:bg-muted/60 hover:text-foreground',
+        children: [
+          jsx(Codicon, { name: open ? 'chevron-down' : 'chevron-right', size: '0.75rem', className: 'shrink-0' }),
+          jsx('span', { className: 'shrink-0 font-medium text-foreground/80', children: `已调用 ${count} 次工具` }),
+          !open && latestLabel && jsx('span', { className: 'min-w-0 flex-1 truncate font-mono opacity-80', children: `（${latestLabel}）` })
+        ]
+      }),
+      open &&
+        jsx('div', {
+          className: 'flex max-h-56 flex-col gap-1 overflow-y-auto border-t border-border/50 px-2.5 py-1.5',
+          children: group.tools.map((t, idx) =>
+            jsxs(
+              'div',
+              {
+                className: 'flex min-w-0 items-center gap-1.5 font-mono text-[0.65rem]',
+                children: [
+                  jsx(StatusDot, { tone: 'good' }),
+                  jsx('span', { className: 'shrink-0 text-foreground/85', children: t.name }),
+                  t.context && jsx('span', { className: 'min-w-0 truncate text-muted-foreground', children: t.context })
+                ]
+              },
+              `${t.id}-${idx}`
+            )
+          )
+        })
+    ]
+  })
 }
 
 function useLiveSync(ctx) {
@@ -423,7 +546,7 @@ function CardTile({ card, liveInfo, isStalled, selected, onSelect }) {
           }),
           (isLive || isVerifying || isStalled || card.status === 'interrupted') &&
             jsx('span', {
-              className: `min-w-0 truncate ${isStalled || card.status === 'interrupted' ? 'text-destructive font-medium' : 'text-foreground/80'}`,
+              className: `min-w-0 truncate ${isStalled || card.status === 'interrupted' ? 'font-medium text-destructive' : 'text-foreground/80'}`,
               children: isStalled
                 ? '超时告警'
                 : card.status === 'interrupted'
@@ -452,6 +575,103 @@ function CardTile({ card, liveInfo, isStalled, selected, onSelect }) {
               })
             ]
           })
+        ]
+      })
+    ]
+  })
+}
+
+function RunSwitcher({ runs, activeRun, totalCards, onPickRun, onNewRun }) {
+  if (runs.length === 0) return null
+  const label = activeRun ? activeRun.title : '选择项目'
+
+  return jsxs(DropdownMenu, {
+    children: [
+      jsx(DropdownMenuTrigger, {
+        asChild: true,
+        children: jsxs(Button, {
+          size: 'sm',
+          variant: 'ghost',
+          className: 'h-7 max-w-60 min-w-0 shrink gap-1.5 px-2 font-normal',
+          children: [
+            jsx(Codicon, { name: 'project', size: '0.8125rem', className: 'shrink-0 text-(--ui-text-tertiary,var(--muted-foreground))' }),
+            jsx('span', { className: 'shrink-0 text-[0.6875rem] font-medium text-(--ui-text-tertiary,var(--muted-foreground))', children: '项目' }),
+            jsx('span', { className: 'min-w-0 flex-1 truncate text-xs font-medium text-foreground', children: label }),
+            jsx('span', { className: 'shrink-0 text-[0.6875rem] tabular-nums text-(--ui-text-quaternary,var(--muted-foreground))', children: totalCards }),
+            jsx(Codicon, { name: 'chevron-down', size: '0.8125rem', className: 'shrink-0 text-(--ui-text-tertiary,var(--muted-foreground))' })
+          ]
+        })
+      }),
+      jsxs(DropdownMenuContent, {
+        align: 'start',
+        className: 'w-72',
+        children: [
+          runs.map(r => {
+            const cnt = r.card_counts || { total: 0, active: 0, done: 0, blocked: 0 }
+            const tone = cnt.blocked > 0 ? 'bad' : cnt.active > 0 || r.phase === 'running' ? 'good' : 'muted'
+            return jsxs(
+              DropdownMenuItem,
+              {
+                className: 'flex items-center gap-2 text-xs',
+                onSelect: () => onPickRun(r.id),
+                children: [
+                  jsx(StatusDot, { tone }),
+                  jsx('span', { className: `min-w-0 flex-1 truncate ${r.id === activeRun?.id ? 'font-semibold' : ''}`, children: r.title }),
+                  jsx('span', { className: 'shrink-0 text-[0.625rem] text-muted-foreground', children: MODE_SHORT_LABELS[r.mode] || '协作' }),
+                  jsx('span', { className: 'shrink-0 tabular-nums text-[0.6875rem] text-muted-foreground', children: `${cnt.done}/${cnt.total}` })
+                ]
+              },
+              r.id
+            )
+          }),
+          jsx(DropdownMenuSeparator, {}),
+          jsxs(DropdownMenuItem, {
+            className: 'flex items-center gap-1.5 text-xs font-medium',
+            onSelect: onNewRun,
+            children: [
+              jsx(Codicon, { name: 'add', size: '0.8rem' }),
+              '新建并行项目…'
+            ]
+          })
+        ]
+      })
+    ]
+  })
+}
+
+function RoleFilterMenu({ value, onChange }) {
+  const active = value !== 'all'
+  const currentLabel = active && ROLE_META[value] ? `${ROLE_META[value].badge} · ${ROLE_META[value].label}` : '筛选角色'
+
+  return jsxs(DropdownMenu, {
+    children: [
+      jsx(DropdownMenuTrigger, {
+        asChild: true,
+        children: jsxs(Button, {
+          size: 'xs',
+          variant: active ? 'secondary' : 'ghost',
+          className: 'gap-1 text-xs text-muted-foreground hover:text-foreground',
+          children: [
+            jsx(Codicon, { name: 'filter', size: '0.75rem' }),
+            active && jsx('span', { className: 'text-foreground', children: currentLabel })
+          ]
+        })
+      }),
+      jsxs(DropdownMenuContent, {
+        align: 'start',
+        children: [
+          jsx(DropdownMenuItem, { onSelect: () => onChange('all'), children: '全部角色' }, 'all'),
+          jsx(DropdownMenuSeparator, {}),
+          ['architect', 'researcher', 'frontend', 'backend', 'verifier'].map(r =>
+            jsx(
+              DropdownMenuItem,
+              {
+                onSelect: () => onChange(r),
+                children: `${ROLE_META[r].badge} · ${ROLE_META[r].label}`
+              },
+              r
+            )
+          )
         ]
       })
     ]
@@ -690,14 +910,7 @@ function NewRunDialog({ ctx, open, onClose, onCreated }) {
       haptic('success')
 
       if (rtSid) {
-        const repoHint = run.repo_path ? ` | repo_path: ${run.repo_path}` : ''
-        const modeHint =
-          run.mode === 'audit'
-            ? '只读审查模式（audit）：请直接用 devswarm_lock_contract / devswarm_dispatch_wave 派发只读侦察卡，无需重型契约。'
-            : run.mode === 'goal'
-              ? '目标模式（goal）：请先侦察/锁定契约与卡片，再全自动按波次推进并核验。'
-              : '协作模式（collab）：请先分析/锁定契约并拆分卡片，等待确认后派发编码波次。'
-        const promptText = `[Dev Swarm Run: ${run.id} | mode: ${run.mode}${repoHint} | controller_session_key: ${storedSid}]\n${modeHint}\n\n${cleanGoal}`
+        const promptText = buildArchitectEnvelope(run, storedSid, cleanGoal)
         host.request('prompt.submit', { session_id: rtSid, text: promptText }).catch(() => {})
       }
     } catch (err) {
@@ -1025,7 +1238,7 @@ function CardDetailDrawer({ ctx, runId, card, liveInfo, runtimeSid, onClose }) {
   })
 }
 
-function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExternal, onCollapse, newRunTrigger }) {
+function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExternal, onCollapse }) {
   const qc = useQueryClient()
   const [draft, setDraft] = useState('')
   const [draftMode, setDraftMode] = useState('audit')
@@ -1045,35 +1258,20 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
   streamingRef.current = streamingText
   const loadedStoredRef = useRef('')
   const bottomRef = useRef(null)
-  const inputRef = useRef(null)
 
-  const startFreshDraft = useCallback(() => {
-    setDetachedNewChat(true)
-    loadedStoredRef.current = ''
-    setChatSid({ runtimeSid: '', storedSid: '', boundRunId: '' })
-    setMessages([])
-    setStreamingText('')
-    streamingRef.current = ''
-    setIsStreaming(false)
-    setActiveTool(null)
-    setChatError('')
-    setTimeout(() => inputRef.current?.focus?.(), 40)
-  }, [])
-
-  useEffect(() => {
-    if (newRunTrigger > 0) {
-      startFreshDraft()
-    }
-  }, [newRunTrigger, startFreshDraft])
-
-  const refreshFromStoredSession = useCallback(storedKey => {
-    if (!storedKey) return
-    host
+  const syncFromStoredSession = useCallback(storedKey => {
+    if (!storedKey) return Promise.resolve()
+    return host
       .request('session.resume', { session_id: storedKey })
       .then(res => {
-        if (chatSidRef.current.storedSid !== storedKey) return
-        setMessages(normalizeHistoryMessages(res?.messages))
-        setIsStreaming(Boolean(res?.running))
+        if (chatSidRef.current.storedSid && chatSidRef.current.storedSid !== storedKey) return
+        const state = normalizeResumeState(res)
+        setMessages(state.messages)
+        if (state.inflightAssistant && !streamingRef.current) {
+          streamingRef.current = state.inflightAssistant
+          setStreamingText(state.inflightAssistant)
+        }
+        setIsStreaming(state.running)
       })
       .catch(() => {})
   }, [])
@@ -1085,6 +1283,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
       setChatSid({ runtimeSid: '', storedSid: '', boundRunId: '' })
       setMessages([])
       setStreamingText('')
+      streamingRef.current = ''
       setIsStreaming(false)
       setActiveTool(null)
       return
@@ -1096,6 +1295,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
       setChatSid({ runtimeSid: '', storedSid: '', boundRunId: activeRun.id })
       setMessages([])
       setStreamingText('')
+      streamingRef.current = ''
       setIsStreaming(false)
       setActiveTool(null)
       return
@@ -1114,11 +1314,12 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
         if (cancelled) return
         loadedStoredRef.current = storedKey
         const rtSid = String(res?.session_id || '')
+        const state = normalizeResumeState(res)
         setChatSid({ runtimeSid: rtSid, storedSid: storedKey, boundRunId: activeRun.id })
-        setMessages(normalizeHistoryMessages(res?.messages))
-        setIsStreaming(Boolean(res?.running))
-        setStreamingText('')
-        streamingRef.current = ''
+        setMessages(state.messages)
+        streamingRef.current = state.inflightAssistant
+        setStreamingText(state.inflightAssistant)
+        setIsStreaming(state.running)
       })
       .catch(err => {
         if (cancelled) return
@@ -1132,6 +1333,16 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
       cancelled = true
     }
   }, [activeRun?.id, activeRun?.controller_session_key, detachedNewChat])
+
+  // Periodic background sync while Architect turn is in flight (helps recover resumed mid-turn output).
+  useEffect(() => {
+    const storedKey = chatSid.storedSid
+    if (!isStreaming || !storedKey) return
+    const timer = setInterval(() => {
+      void syncFromStoredSession(storedKey)
+    }, 3000)
+    return () => clearInterval(timer)
+  }, [isStreaming, chatSid.storedSid, syncFromStoredSession])
 
   useEffect(() => {
     const matchSid = ev => {
@@ -1200,7 +1411,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
             return [...prev, { id: `done-${Date.now()}-${Math.random()}`, role: 'assistant', text: finalText }]
           })
         } else if (chatSidRef.current.storedSid) {
-          refreshFromStoredSession(chatSidRef.current.storedSid)
+          void syncFromStoredSession(chatSidRef.current.storedSid)
         }
         qc.invalidateQueries({ queryKey: [ID] })
       }),
@@ -1217,11 +1428,13 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
         if (typeof off === 'function') off()
       }
     }
-  }, [ctx, qc, refreshFromStoredSession])
+  }, [ctx, qc, syncFromStoredSession])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
   }, [messages.length, streamingText, activeTool])
+
+  const groupedItems = useMemo(() => groupChatItems(messages), [messages])
 
   const handleSend = useCallback(async () => {
     const raw = draft.trim()
@@ -1263,15 +1476,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
         setChatSid({ runtimeSid: rtSid, storedSid, boundRunId: createdRun.id })
         qc.invalidateQueries({ queryKey: [ID] })
         onRunCreated?.(createdRun.id)
-
-        const repoHint = createdRun.repo_path ? ` | repo_path: ${createdRun.repo_path}` : ''
-        const modeHint =
-          createdRun.mode === 'audit'
-            ? '只读审查模式（audit）：跳过重型契约与合并，直接用 devswarm_lock_contract / devswarm_dispatch_wave 派发只读侦察卡即可。'
-            : createdRun.mode === 'goal'
-              ? '目标模式（goal）：请先侦察/锁定契约与卡片，再按波次全自动推进并核验 DoD。'
-              : '协作模式（collab）：请先分析/锁定契约并拆分卡片，与我对齐或待确认后再派发编码波次。'
-        promptText = `[Dev Swarm Run: ${createdRun.id} | mode: ${createdRun.mode}${repoHint} | controller_session_key: ${storedSid}]\n${modeHint}\n\n${parsed.goal}`
+        promptText = buildArchitectEnvelope(createdRun, storedSid, parsed.goal)
       } else {
         if (!activeRun.controller_session_key && storedSid) {
           await ctx.rest(`/runs/${encodeURIComponent(activeRun.id)}/session`, {
@@ -1282,12 +1487,12 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
           qc.invalidateQueries({ queryKey: [ID] })
         }
         if (cardCount === 0 && messages.length === 0) {
-          promptText = `[Dev Swarm Run: ${activeRun.id} | mode: ${activeRun.mode} | repo_path: ${activeRun.repo_path || ''}]\n当前任务尚未创建卡片，请基于该 run_id 推进（不要重复新建 run）：\n\n${raw}`
+          promptText = buildArchitectEnvelope(activeRun, storedSid, raw)
         }
       }
 
       setDraft('')
-      setMessages(prev => [...prev, { id: `u-${Date.now()}`, role: 'user', text: raw }])
+      setMessages(prev => [...prev, { id: `u-${Date.now()}`, role: 'user', text: stripSwarmEnvelope(raw) }])
       setIsStreaming(true)
       streamingRef.current = ''
       setStreamingText('')
@@ -1326,6 +1531,14 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
             children: [
               effectiveStoredSid &&
                 jsx(Button, {
+                  size: 'icon-xs',
+                  variant: 'ghost',
+                  title: '同步历史记录',
+                  onClick: () => void syncFromStoredSession(effectiveStoredSid),
+                  children: jsx(Codicon, { name: 'refresh', size: '0.75rem' })
+                }),
+              effectiveStoredSid &&
+                jsx(Button, {
                   size: 'xs',
                   variant: 'ghost',
                   onClick: () => onOpenExternal(effectiveStoredSid),
@@ -1350,7 +1563,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
               children: [jsx(GlyphSpinner, {}), '正在同步主控会话历史…']
             }),
           !resuming &&
-            messages.length === 0 &&
+            groupedItems.length === 0 &&
             !streamingText &&
             jsxs('div', {
               className: 'flex flex-col gap-2 rounded-lg border border-dashed border-border bg-muted/30 p-3 text-xs text-muted-foreground',
@@ -1359,14 +1572,18 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
                 jsx('div', {
                   className: 'leading-relaxed',
                   children: showModePicker
-                    ? '选择工作模式并输入项目目标或仓库路径，只读分析会自动进入「审查」模式；需要发截图/大文件可点上方「全屏会话」。'
-                    : `当前绑定任务「${activeRun?.title || ''}」。发送补充指令后会实时调度右侧看板。`
+                    ? '选择工作模式并输入目标。架构师会自动创建侦察/分工卡派给子智能体，不会自己代工，并在右侧看板实时呈现。'
+                    : `当前绑定任务「${activeRun?.title || ''}」。发送确认意见、补充约束或调整分工。`
                 })
               ]
             }),
           jsxs('div', {
             className: 'flex flex-col gap-2.5',
-            children: messages.map(msg => {
+            children: groupedItems.map(item => {
+              if (item.type === 'tool_group') {
+                return jsx(ToolGroupRow, { group: item }, item.id)
+              }
+              const msg = item.message
               if (msg.role === 'user') {
                 return jsx(
                   'div',
@@ -1374,21 +1591,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
                     className: 'ml-8 self-end rounded-lg bg-primary/12 px-3 py-2 text-xs leading-relaxed text-foreground whitespace-pre-wrap break-words',
                     children: msg.text
                   },
-                  msg.id
-                )
-              }
-              if (msg.role === 'tool') {
-                return jsxs(
-                  'div',
-                  {
-                    className: 'flex min-w-0 items-center gap-1.5 rounded border border-border/60 bg-muted/40 px-2 py-1 text-[0.6875rem] text-muted-foreground',
-                    children: [
-                      jsx(StatusDot, { tone: 'good' }),
-                      jsx('span', { className: 'shrink-0 font-mono text-foreground/80', children: msg.name }),
-                      msg.context && jsx('span', { className: 'min-w-0 truncate', children: msg.context })
-                    ]
-                  },
-                  msg.id
+                  item.id
                 )
               }
               return jsx(
@@ -1397,7 +1600,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
                   className: 'min-w-0 rounded-lg border border-border/70 bg-background/70 px-3 py-2 text-xs text-foreground',
                   children: jsx(MarkdownBox, { text: msg.text })
                 },
-                msg.id
+                item.id
               )
             })
           }),
@@ -1444,7 +1647,6 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
               ]
             }),
           jsx(Textarea, {
-            ref: inputRef,
             rows: 2,
             value: draft,
             onChange: e => setDraft(e.target.value),
@@ -1456,7 +1658,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
             },
             placeholder: showModePicker
               ? '输入目标与目录（如：先分析 E:\\vscode\\pearl-walle）…'
-              : '向架构师发送指令、补充约束或调整波次…'
+              : '回复架构师确认方案、补充需求或调整波次…'
           }),
           jsxs('div', {
             className: 'flex items-center justify-between gap-2',
@@ -1469,7 +1671,7 @@ function ArchitectChatPane({ ctx, activeRun, cardCount, onRunCreated, onOpenExte
                 size: 'xs',
                 disabled: !draft.trim() || sending,
                 onClick: handleSend,
-                children: sending ? '发送中…' : isStreaming ? '发送' : '发送'
+                children: sending ? '发送中…' : '发送'
               })
             ]
           })
@@ -1487,16 +1689,36 @@ function WarRoom({ ctx }) {
   const rolesQuery = useRoles(ctx)
   const runs = useMemo(() => (runsQuery.data && runsQuery.data.runs) || [], [runsQuery.data])
 
-  const [pickedRunId, setPickedRunId] = useState('')
+  const [pickedRunId, setPickedRunId] = useState(() => String(ctx.storage?.get?.('pickedRunId', '') || ''))
   const [tab, setTab] = useState('kanban')
   const [selectedCardId, setSelectedCardId] = useState('')
   const [roleFilter, setRoleFilter] = useState('all')
   const [search, setSearch] = useState('')
-  const [chatToggle, setChatToggle] = useState(null)
-  const [newRunTrigger, setNewRunTrigger] = useState(0)
+  const [chatOpen, setChatOpen] = useState(() => {
+    const saved = ctx.storage?.get?.('chatOpen', null)
+    return typeof saved === 'boolean' ? saved : true
+  })
   const [colOverrides, setColOverrides] = useState({})
   const [newCardOpen, setNewCardOpen] = useState(false)
   const [newRunOpen, setNewRunOpen] = useState(false)
+
+  const selectRun = useCallback(
+    v => {
+      setPickedRunId(v)
+      ctx.storage?.set?.('pickedRunId', v)
+      setSelectedCardId('')
+      setColOverrides({})
+    },
+    [ctx]
+  )
+
+  const toggleChat = useCallback(
+    next => {
+      setChatOpen(next)
+      ctx.storage?.set?.('chatOpen', Boolean(next))
+    },
+    [ctx]
+  )
 
   const activeRunId = useMemo(() => {
     if (pickedRunId && runs.some(r => r.id === pickedRunId)) return pickedRunId
@@ -1537,7 +1759,6 @@ function WarRoom({ ctx }) {
   }, [cards, roleFilter, search])
 
   const selectedCard = useMemo(() => cards.find(c => c.id === selectedCardId) || null, [cards, selectedCardId])
-  const chatOpen = chatToggle !== null ? chatToggle : runs.length === 0
 
   const modeMut = useMutation({
     mutationFn: mode => ctx.rest(`/runs/${encodeURIComponent(activeRunId)}/mode`, { method: 'POST', body: { mode } }),
@@ -1585,36 +1806,22 @@ function WarRoom({ ctx }) {
               className: 'rounded-full bg-(--ui-bg-quaternary,var(--muted)) px-1.5 py-px text-[0.625rem] tabular-nums text-muted-foreground',
               children: cards.length
             }),
-          runs.length > 0 &&
-            jsxs(Select, {
-              value: activeRunId,
-              onValueChange: v => {
-                setPickedRunId(v)
-                setSelectedCardId('')
-                setColOverrides({})
-              },
-              children: [
-                jsx(SelectTrigger, {
-                  className: 'h-7 w-52 max-w-52 min-w-0 overflow-hidden text-xs [&>span]:min-w-0 [&>span]:flex-1 [&>span]:truncate [&>span]:text-left',
-                  children: jsx(SelectValue, { placeholder: '选择项目' })
-                }),
-                jsx(SelectContent, {
-                  children: runs.map(r => {
-                    const cnt = r.card_counts || { total: 0, done: 0 }
-                    return jsx(
-                      SelectItem,
-                      { key: r.id, value: r.id, children: `${r.title} (${cnt.done}/${cnt.total})` },
-                      r.id
-                    )
-                  })
-                })
-              ]
-            }),
+          jsx(HeaderControl, {
+            id: 'dev-swarm:run-switcher',
+            children: jsx(RunSwitcher, {
+              runs,
+              activeRun: run,
+              totalCards: cards.length,
+              onPickRun: selectRun,
+              onNewRun: () => setNewRunOpen(true)
+            })
+          }),
           run &&
             jsx(Badge, {
               variant: (PHASE_BADGE[run.phase] || PHASE_BADGE.planning).variant,
               children: (PHASE_BADGE[run.phase] || { label: run.phase }).label
             }),
+          tab === 'kanban' && run && jsx(RoleFilterMenu, { value: roleFilter, onChange: setRoleFilter }),
           tab === 'kanban' &&
             run &&
             jsx(SearchField, {
@@ -1623,28 +1830,6 @@ function WarRoom({ ctx }) {
               value: search,
               onChange: setSearch,
               containerClassName: 'w-36 sm:w-44'
-            }),
-          tab === 'kanban' &&
-            run &&
-            jsxs(Select, {
-              value: roleFilter,
-              onValueChange: setRoleFilter,
-              children: [
-                jsx(SelectTrigger, {
-                  className: 'h-7 w-28 min-w-0 text-xs',
-                  children: jsx(SelectValue, {})
-                }),
-                jsxs(SelectContent, {
-                  children: [
-                    jsx(SelectItem, { value: 'all', children: '全部角色' }, 'all'),
-                    jsx(SelectItem, { value: 'architect', children: 'A · 架构师' }, 'architect'),
-                    jsx(SelectItem, { value: 'researcher', children: 'R · 侦察员' }, 'researcher'),
-                    jsx(SelectItem, { value: 'frontend', children: 'F · UI / 前端' }, 'frontend'),
-                    jsx(SelectItem, { value: 'backend', children: 'B · 后端' }, 'backend'),
-                    jsx(SelectItem, { value: 'verifier', children: 'V · 审查测试' }, 'verifier')
-                  ]
-                })
-              ]
             }),
           jsxs('div', {
             className: 'ml-auto flex flex-wrap items-center gap-1.5',
@@ -1691,7 +1876,7 @@ function WarRoom({ ctx }) {
               jsxs(Button, {
                 size: 'xs',
                 variant: chatOpen ? 'secondary' : 'ghost',
-                onClick: () => setChatToggle(!chatOpen),
+                onClick: () => toggleChat(!chatOpen),
                 children: [
                   jsx(Codicon, { name: 'comment-discussion', size: '0.8rem' }),
                   chatOpen ? '收起对话' : '架构师对话'
@@ -1727,11 +1912,7 @@ function WarRoom({ ctx }) {
                   size: 'xs',
                   variant: isSelected ? 'secondary' : 'ghost',
                   className: 'h-6 max-w-52 shrink-0 gap-1.5 px-2 text-[0.6875rem]',
-                  onClick: () => {
-                    setPickedRunId(r.id)
-                    setSelectedCardId('')
-                    setColOverrides({})
-                  },
+                  onClick: () => selectRun(r.id),
                   children: [
                     jsx(StatusDot, { tone: dotTone }),
                     jsx('span', { className: 'truncate', children: r.title }),
@@ -1759,13 +1940,11 @@ function WarRoom({ ctx }) {
               activeRun: run,
               cardCount: cards.length,
               onRunCreated: id => {
-                setPickedRunId(id)
-                setSelectedCardId('')
+                selectRun(id)
                 setTab('kanban')
               },
               onOpenExternal: openControllerSession,
-              onCollapse: () => setChatToggle(false),
-              newRunTrigger
+              onCollapse: () => toggleChat(false)
             }),
           jsxs('div', {
             className: 'flex min-w-0 flex-1 overflow-hidden',
@@ -1791,7 +1970,7 @@ function WarRoom({ ctx }) {
                               jsx(Button, {
                                 size: 'sm',
                                 variant: 'outline',
-                                onClick: () => setChatToggle(true),
+                                onClick: () => toggleChat(true),
                                 children: '展开架构师对话'
                               })
                           ]
@@ -2103,9 +2282,7 @@ function WarRoom({ ctx }) {
         open: newRunOpen,
         onClose: () => setNewRunOpen(false),
         onCreated: id => {
-          setPickedRunId(id)
-          setSelectedCardId('')
-          setColOverrides({})
+          selectRun(id)
           setTab('kanban')
         }
       })
