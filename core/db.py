@@ -342,6 +342,17 @@ class SwarmDB:
             row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         return self._hydrate_run(row) if row else None
 
+    def delete_run(self, run_id: str) -> bool:
+        with self.tx() as conn:
+            conn.execute("DELETE FROM child_mappings WHERE run_id = ?", (run_id,))
+            conn.execute("DELETE FROM merge_queue WHERE run_id = ?", (run_id,))
+            conn.execute("DELETE FROM cost_ledger WHERE run_id = ?", (run_id,))
+            conn.execute("DELETE FROM board_messages WHERE run_id = ?", (run_id,))
+            conn.execute("DELETE FROM cards WHERE run_id = ?", (run_id,))
+            conn.execute("DELETE FROM waves WHERE run_id = ?", (run_id,))
+            cur = conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+            return cur.rowcount > 0
+
     def ensure_wave(self, run_id: str, wave: int, status: str = "running", reset_claim: bool = False) -> None:
         now = time.time()
         with self.tx() as conn:

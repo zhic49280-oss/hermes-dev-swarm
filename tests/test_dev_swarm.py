@@ -503,6 +503,15 @@ class TestFastApiAndDesktopPlugin(unittest.TestCase):
         self.assertIsNone(self.db.get_card(cid2))
         self.assertEqual(len(self.db.list_cards(r1["id"])), 1)
 
+        # DELETE /runs/{run_id} deletes the entire run and all dependent records
+        del_run = self.client.delete(f"/api/plugins/dev-swarm/runs/{r1['id']}")
+        self.assertEqual(del_run.status_code, 200)
+        self.assertEqual(del_run.json()["deleted"], r1["id"])
+        self.assertEqual(self.client.get(f"/api/plugins/dev-swarm/runs/{r1['id']}").status_code, 404)
+        self.assertEqual(self.db.list_cards(r1["id"]), [])
+        remaining_ids = [r["id"] for r in self.client.get("/api/plugins/dev-swarm/runs").json()["runs"]]
+        self.assertEqual(remaining_ids, [r2["id"]])
+
 
 class TestAuditModeAndV04Fixes(unittest.TestCase):
     def setUp(self) -> None:

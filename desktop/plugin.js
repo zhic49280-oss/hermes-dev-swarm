@@ -581,7 +581,7 @@ function CardTile({ card, liveInfo, isStalled, selected, onSelect }) {
   })
 }
 
-function RunSwitcher({ runs, activeRun, totalCards, onPickRun, onNewRun }) {
+function RunSwitcher({ runs, activeRun, totalCards, onPickRun, onNewRun, onDeleteRun }) {
   if (runs.length === 0) return null
   const label = activeRun ? activeRun.title : '选择项目'
 
@@ -632,7 +632,17 @@ function RunSwitcher({ runs, activeRun, totalCards, onPickRun, onNewRun }) {
               jsx(Codicon, { name: 'add', size: '0.8rem' }),
               '新建并行项目…'
             ]
-          })
+          }),
+          activeRun &&
+            jsxs(DropdownMenuItem, {
+              variant: 'destructive',
+              className: 'flex items-center gap-1.5 text-xs font-medium text-destructive',
+              onSelect: () => onDeleteRun(activeRun),
+              children: [
+                jsx(Codicon, { name: 'trash', size: '0.8rem' }),
+                '删除当前项目…'
+              ]
+            })
         ]
       })
     ]
@@ -1701,6 +1711,7 @@ function WarRoom({ ctx }) {
   const [colOverrides, setColOverrides] = useState({})
   const [newCardOpen, setNewCardOpen] = useState(false)
   const [newRunOpen, setNewRunOpen] = useState(false)
+  const [deleteRunTarget, setDeleteRunTarget] = useState(null)
 
   const selectRun = useCallback(
     v => {
@@ -1786,6 +1797,23 @@ function WarRoom({ ctx }) {
       qc.invalidateQueries({ queryKey: [ID] })
     }
   })
+  const deleteRunMut = useMutation({
+    mutationFn: targetId => ctx.rest(`/runs/${encodeURIComponent(targetId)}`, { method: 'DELETE' }),
+    onSuccess: (_data, targetId) => {
+      haptic('tap')
+      if (pickedRunId === targetId) {
+        setPickedRunId('')
+        ctx.storage?.set?.('pickedRunId', '')
+      }
+      setSelectedCardId('')
+      setDeleteRunTarget(null)
+      qc.invalidateQueries({ queryKey: [ID] })
+      host.notify({ kind: 'info', message: '已删除该项目' })
+    },
+    onError: err => {
+      host.notifyError?.({ message: String(err?.message || err || '删除失败') })
+    }
+  })
 
   const roles = (rolesQuery.data && rolesQuery.data.roles) || []
   const boardHasWork = cards.length > 0
@@ -1813,7 +1841,8 @@ function WarRoom({ ctx }) {
               activeRun: run,
               totalCards: cards.length,
               onPickRun: selectRun,
-              onNewRun: () => setNewRunOpen(true)
+              onNewRun: () => setNewRunOpen(true),
+              onDeleteRun: r => setDeleteRunTarget(r)
             })
           }),
           run &&
@@ -1873,6 +1902,15 @@ function WarRoom({ ctx }) {
                   ? jsx(Button, { size: 'xs', variant: 'secondary', onClick: () => resumeMut.mutate(), children: '继续' })
                   : run.phase === 'running' &&
                     jsx(Button, { size: 'xs', variant: 'ghost', onClick: () => pauseMut.mutate(), children: '暂停' })),
+              run &&
+                jsx(Button, {
+                  size: 'icon-xs',
+                  variant: 'ghost',
+                  title: '删除当前项目',
+                  className: 'text-muted-foreground hover:text-destructive',
+                  onClick: () => setDeleteRunTarget(run),
+                  children: jsx(Codicon, { name: 'trash', size: '0.8rem' })
+                }),
               jsxs(Button, {
                 size: 'xs',
                 variant: chatOpen ? 'secondary' : 'ghost',
@@ -1907,16 +1945,30 @@ function WarRoom({ ctx }) {
               const isSelected = r.id === activeRunId
               const dotTone = cnt.blocked > 0 ? 'bad' : cnt.active > 0 || r.phase === 'running' ? 'good' : 'muted'
               return jsxs(
-                Button,
+                'div',
                 {
-                  size: 'xs',
-                  variant: isSelected ? 'secondary' : 'ghost',
-                  className: 'h-6 max-w-52 shrink-0 gap-1.5 px-2 text-[0.6875rem]',
-                  onClick: () => selectRun(r.id),
+                  className: `group/pill flex h-6 max-w-56 shrink-0 items-center rounded-md pr-0.5 transition-colors ${isSelected ? 'bg-secondary text-secondary-foreground' : 'hover:bg-muted/60'}`,
                   children: [
-                    jsx(StatusDot, { tone: dotTone }),
-                    jsx('span', { className: 'truncate', children: r.title }),
-                    jsx('span', { className: 'tabular-nums text-muted-foreground', children: `${cnt.done}/${cnt.total}` })
+                    jsxs('button', {
+                      type: 'button',
+                      className: 'flex h-6 min-w-0 items-center gap-1.5 px-2 text-[0.6875rem]',
+                      onClick: () => selectRun(r.id),
+                      children: [
+                        jsx(StatusDot, { tone: dotTone }),
+                        jsx('span', { className: 'truncate', children: r.title }),
+                        jsx('span', { className: 'tabular-nums text-muted-foreground', children: `${cnt.done}/${cnt.total}` })
+                      ]
+                    }),
+                    jsx('button', {
+                      type: 'button',
+                      title: `删除项目「${r.title}」`,
+                      className: 'grid size-4 shrink-0 place-items-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/15 hover:text-destructive group-hover/pill:opacity-100 focus-visible:opacity-100',
+                      onClick: e => {
+                        e.stopPropagation()
+                        setDeleteRunTarget(r)
+                      },
+                      children: jsx(Codicon, { name: 'close', size: '0.65rem' })
+                    })
                   ]
                 },
                 r.id
@@ -2285,6 +2337,50 @@ function WarRoom({ ctx }) {
           selectRun(id)
           setTab('kanban')
         }
+      }),
+      jsx(Dialog, {
+        open: Boolean(deleteRunTarget),
+        onOpenChange: v => {
+          if (!v && !deleteRunMut.isPending) setDeleteRunTarget(null)
+        },
+        children: jsxs(DialogContent, {
+          className: 'w-[min(28rem,92vw)] max-w-none',
+          children: [
+            jsx(DialogHeader, {
+              children: jsx(DialogTitle, { children: '删除 Swarm 项目' })
+            }),
+            jsxs('div', {
+              className: 'flex flex-col gap-2 text-xs text-muted-foreground',
+              children: [
+                jsx('div', {
+                  className: 'text-foreground',
+                  children: `确定要删除项目「${deleteRunTarget?.title || ''}」吗？`
+                }),
+                jsx('div', {
+                  children: '该操作会删除该项目下的所有任务卡、协作消息与合并记录（不会删除你的项目代码仓库或主对话会话记录）。'
+                })
+              ]
+            }),
+            jsxs(DialogFooter, {
+              children: [
+                jsx(Button, {
+                  variant: 'ghost',
+                  size: 'sm',
+                  disabled: deleteRunMut.isPending,
+                  onClick: () => setDeleteRunTarget(null),
+                  children: '取消'
+                }),
+                jsx(Button, {
+                  variant: 'destructive',
+                  size: 'sm',
+                  disabled: deleteRunMut.isPending || !deleteRunTarget,
+                  onClick: () => deleteRunTarget && deleteRunMut.mutate(deleteRunTarget.id),
+                  children: deleteRunMut.isPending ? '删除中…' : '确认删除'
+                })
+              ]
+            })
+          ]
+        })
       })
     ]
   })

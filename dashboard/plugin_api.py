@@ -188,6 +188,18 @@ def get_run_detail(run_id: str) -> dict[str, Any]:
     }
 
 
+@router.delete("/runs/{run_id}")
+def delete_run_endpoint(run_id: str) -> dict[str, Any]:
+    db, orch, _ = _get_runtime()
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    deleted = db.delete_run(run_id)
+    if deleted:
+        _broadcast_updated(run_id, "run.deleted", orch)
+    return {"ok": True, "deleted": run_id if deleted else ""}
+
+
 @router.post("/runs/{run_id}/approve")
 def approve_run(run_id: str, body: Optional[ApproveBody] = Body(default=None)) -> dict[str, Any]:
     db, orch, _ = _get_runtime()
